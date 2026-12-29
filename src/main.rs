@@ -1,12 +1,15 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod archive;
+mod dig;
 mod drag;
 mod fileop;
+mod keys;
 mod ops;
 mod search;
 mod settings;
 mod shell;
+mod start;
 mod thumbs;
 mod ui;
 mod watch;
@@ -16,15 +19,37 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use fileop::Report;
-use ops::{Entry, SortBy};
+use ops::{Entry, GroupBy, SortBy};
 use search::Only;
-use settings::Settings;
+use dig::Dig;
+use settings::{Settings, View};
 use windows_sys::Win32::UI::Shell as sh;
+
+/// Tells the work for a tab to end once the tab is closed or shows something else.
+#[derive(Default)]
+struct Stop(Arc<AtomicBool>);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// A run of files under one heading.
+struct Section {
+    first: usize,
+    count: usize,
+    name: String,
+}
+
+const HEADING: f32 = 32.0;
+const LOCKED: &str = "This is inside an archive. Unpack it first to change something.";
 
 pub struct Tab {
     id: u64,
@@ -40,8 +65,22 @@ pub struct Tab {
     /// The drives searched.
     roots: Vec<PathBuf>,
     only: Only,
+    /// The search looks into the files of this folder, instead of at names.
+    dig: Option<Dig>,
+    /// For what that found: the number of its group and the line of text.
+    notes: HashMap<OsString, (u32, String)>,
+    stop: Stop,
+    view: View,
+    /// The archive this shows the inside of, and where in it.
+    packed: Option<(PathBuf, PathBuf)>,
+    /// Parts of `visible`; empty without groups.
+    sections: Vec<Section>,
     /// Shows what takes up space: folders with all inside them, biggest first.
     space: bool,
+    /// The sizes of folders are in `entries`.
+    measured: bool,
+    /// Something on the drive changed since; looked at now and then only.
+    resized: bool,
     /// How many files matched, which can be more than are listed.
     total: usize,
     /// The files shown have changed since they were read; `listed` is when that was.
@@ -75,17 +114,116 @@ impl Tab {
     }
 
     fn apply_filter(&mut self) {
-        let f = if self.search { String::new() } else { self.filter.to_lowercase() };
+        let f = if self.search && matches!(self.digs(), None | Some(Dig::Text)) { String::new() } else { self.filter.to_lowercase() };
         self.visible = (0..self.entries.len()).filter(|&i| {
             let e = &self.entries[i];
             (self.hidden || self.search || self.space || !e.hidden) && e.lower.contains(&f)
         }).collect();
+        self.divide();
         self.cursor = self.cursor.min(self.visible.len().saturating_sub(1));
         self.anchor = self.anchor.min(self.visible.len().saturating_sub(1));
     }
 
+    /// Puts what is visible in groups, each in the order it was in.
+    fn divide(&mut self) {
+        self.sections.clear();
+        let mut keyed: Vec<(usize, &str, usize)> = if self.digs() == Some(Dig::Same) {
+            let mut left = HashMap::<u32, usize>::new();
+            self.entries.iter().filter_map(|e| self.notes.get(&e.name)).for_each(|n| *left.entry(n.0).or_default() += 1);
+            // Once the others are deleted, a file is no longer one of many.
+            let group = |i: &usize| self.notes.get(&self.entries[*i].name).map(|n| n.0).filter(|n| left[n] > 1);
+            self.visible.iter().filter_map(|i| Some((group(i)? as usize, "", *i))).collect()
+        } else if self.search || self.space || self.view.group == GroupBy::Nothing {
+            return;
+        } else {
+            let today = ops::today();
+            self.visible.iter().map(|&i| {
+                let (at, name) = ops::group(self.view.group, &self.entries[i], today, self.measured);
+                (at, name, i)
+            }).collect()
+        };
+        keyed.sort_by_key(|k| k.0);
+        for group in keyed.chunk_by(|a, b| a.0 == b.0) {
+            let name = match group[0].1 {
+                "" => format!("{} the same, {} each", group.len(), ops::human_size(self.entries[group[0].2].size)),
+                name => format!("{name}  ·  {}", group.len()),
+            };
+            let first = self.sections.last().map_or(0, |s| s.first + s.count);
+            self.sections.push(Section { first, count: group.len(), name });
+        }
+        self.visible = keyed.into_iter().map(|k| k.2).collect();
+    }
+
+    /// The headings and lines of files that show between two heights: where each is, and
+    /// the heading or first file on it. Then the height of everything, and of the cursor.
+    fn lines(&self, height: f32, from: f32, to: f32) -> (Vec<(f32, Result<usize, String>)>, f32, f32) {
+        let (mut out, mut y, mut cursor) = (vec![], 0.0, 0.0);
+        let whole = [Section { first: 0, count: self.visible.len(), name: String::new() }];
+        for s in if self.sections.is_empty() { &whole[..] } else { &self.sections } {
+            if !s.name.is_empty() {
+                if y + HEADING > from && y < to {
+                    out.push((y, Err(s.name.clone())));
+                }
+                y += HEADING;
+            }
+            if (s.first..s.first + s.count).contains(&self.cursor) {
+                cursor = y + ((self.cursor - s.first) / self.columns) as f32 * height;
+            }
+            let count = s.count.div_ceil(self.columns);
+            let line = |at: f32| ((at - y) / height).max(0.0) as usize;
+            for l in line(from)..(line(to) + 1).min(count) {
+                out.push((y + l as f32 * height, Ok(s.first + l * self.columns)));
+            }
+            y += count as f32 * height;
+        }
+        (out, y, cursor)
+    }
+
+    /// Shows what is in an archive, where nothing can be changed.
+    pub fn inside(&self) -> bool {
+        self.packed.is_some() && !self.search
+    }
+
+    pub fn digs(&self) -> Option<Dig> {
+        self.dig.filter(|_| self.search)
+    }
+
+    /// Keeps a found file in the results under its new name.
+    fn renamed(&mut self, old: &Path, new: &Path) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.name == old.as_os_str()) {
+            e.name = new.into();
+            if let Some(note) = self.notes.remove(old.as_os_str()) {
+                self.notes.insert(new.into(), note);
+            }
+        }
+    }
+
+    fn resize(&mut self, sizes: &HashMap<String, u64>) {
+        for e in self.entries.iter_mut().filter(|e| e.is_dir) {
+            e.size = sizes.get(&e.label).copied().unwrap_or(0);
+        }
+    }
+
     pub fn root(&self) -> &Path {
         self.path.ancestors().last().unwrap_or(&self.path)
+    }
+
+    /// Moves the keyboard position to where its file is now.
+    fn follow(&mut self, name: Option<OsString>) {
+        if let Some(row) = (0..self.visible.len()).find(|&r| self.row(r).map(|e| &e.name) == name.as_ref()) {
+            (self.cursor, self.anchor) = (row, row);
+        }
+    }
+
+    fn look(&mut self, view: View) {
+        if self.view.grid != view.grid {
+            (self.scroll_to_cursor, self.from) = (true, egui::vec2(0.0, 10.0));
+        }
+        self.view = view;
+        let at = self.row(self.cursor).map(|e| e.name.clone());
+        ops::sort(&mut self.entries, view.sort, view.descending);
+        self.apply_filter();
+        self.follow(at);
     }
 
     fn row(&self, row: usize) -> Option<&Entry> {
@@ -107,6 +245,15 @@ impl Tab {
             self.anchor = row;
         }
         self.cursor = row;
+    }
+
+    /// The visible files the other folder lacks, or has an older version of.
+    /// shortcut: goes by date and only one level deep; compare contents if that misses changes
+    fn newer(&self, other: &Tab) -> HashSet<OsString> {
+        // Some drives keep dates in steps of two seconds.
+        const STEP: u64 = 20_000_000;
+        let there: HashMap<_, _> = other.entries.iter().map(|e| (&e.lower, e)).collect();
+        self.visible.iter().map(|&i| &self.entries[i]).filter(|e| there.get(&e.lower).is_none_or(|o| !e.is_dir && !o.is_dir && e.modified > o.modified + STEP)).map(|e| e.name.clone()).collect()
     }
 
     /// Goes to the next name that starts with what was typed.
@@ -156,6 +303,10 @@ pub enum Act {
     Scope(Option<bool>),
     /// Narrow the search to a kind, size or age.
     Only(Only),
+    /// Have Windows open folders in this app, or in Explorer again.
+    Default,
+    /// Show or hide the size bars in normal lists.
+    Bars,
     /// Turn the space finder on or off.
     Space(bool),
     /// The biggest files on this drive.
@@ -167,6 +318,33 @@ pub enum Act {
     /// Go to the folder a search result is in.
     Reveal(PathBuf),
     Sort(SortBy),
+    Group(GroupBy),
+    /// Show every folder like this one.
+    Everywhere,
+    /// Low rows, so more fit.
+    Compact,
+    /// Look into the files of this folder.
+    Dig(Dig),
+    /// Give the selected files a colour, or take it away.
+    Label(u8),
+    /// Write a note on the selected files.
+    Note,
+    /// Space finder as a map or a list.
+    Map,
+    /// Unpack the archive that is shown.
+    UnzipAll,
+    /// Of files that are the same, select all but one.
+    Extras,
+    /// Two folders side by side, or one again. With a tab: that one next to this.
+    Split,
+    Beside(usize),
+    OtherSide,
+    /// Copy the selected files to the folder on the other side, or move them.
+    Across(bool),
+    /// Select what the other side lacks or has an older version of, on both sides.
+    Compare,
+    /// Drag a pin to another place.
+    MovePin(usize, usize),
     Open,
     Copy,
     Cut,
@@ -180,12 +358,16 @@ pub enum Act {
     TypePath,
     Typed(String),
     NewFile,
-    RenameMany(String),
+    RenameMany(ops::Naming),
     Properties,
     OpenWith,
     CopyPath,
     /// Grid or list.
     Grid(bool),
+    /// The folders above and inside next to each other.
+    Columns,
+    /// Choose the shortcuts.
+    Shortcuts,
     Preview,
     Dark,
     /// Pin a folder to the sidebar, or take it off.
@@ -196,6 +378,7 @@ pub enum Act {
     /// List the folders in this one, for the menu in the path bar.
     LookInside(PathBuf),
     Zip,
+    Zip7,
     Unzip,
     Terminal,
     /// The menu Explorer shows.
@@ -206,8 +389,18 @@ pub enum Act {
     Drag,
 }
 
+/// What to do with files once they are out of their archive.
+enum Then {
+    Open,
+    Copy,
+    CopyTo(PathBuf),
+}
+
 enum Msg {
+    Taken(Result<Vec<PathBuf>, String>, Then),
     Listed { tab: u64, load: u64, took: Duration, result: Result<Vec<Entry>, String>, total: usize },
+    /// More files a look into files found, for one load of a tab, and whether that was all.
+    Dug(u64, u64, Vec<(Entry, (u32, String))>, Option<Duration>),
     /// Whether the drive was read just now; else this is the list of an earlier run.
     Indexed(PathBuf, Arc<search::Index>, bool),
     Changed(PathBuf, search::Changes),
@@ -226,16 +419,27 @@ enum Msg {
     Made(u64, Result<PathBuf, String>),
     Space(HashMap<PathBuf, (u64, u64)>),
     Measured(PathBuf, u64),
+    /// How big the folders in a tab's folder are, for one load of it.
+    Sizes(u64, u64, HashMap<String, u64>),
     /// A folder in the tree: how many items it has and, if it is open, its folders. None if it is gone.
     Branch(PathBuf, Option<usize>, Vec<PathBuf>),
     /// The folders in a folder, for the menu in the path bar.
     Inside(PathBuf, Vec<PathBuf>),
+    /// What is in a folder, for the columns.
+    Column(PathBuf, Vec<Entry>),
     Failed(String),
+    /// The app was started again, maybe for a folder.
+    Show(Option<PathBuf>),
 }
 
 pub struct App {
     tabs: Vec<Tab>,
     active: usize,
+    /// The tabs side by side. The one in front is always one of them.
+    split: Option<[u64; 2]>,
+    /// While drawing: which side, and whether keys go there.
+    side: usize,
+    focused: bool,
     next_id: u64,
     set: Settings,
     /// Where `set` is kept, and what is in there now. No file in tests.
@@ -260,8 +464,15 @@ pub struct App {
     redo: Vec<(&'static str, fileop::Moves)>,
     undoing: bool,
     renaming: Option<(PathBuf, String)>,
-    /// Files to rename together, and the pattern for it.
-    renaming_many: Option<(Vec<PathBuf>, String)>,
+    /// Files to rename together, and how.
+    renaming_many: Option<(Vec<PathBuf>, ops::Naming)>,
+    /// While choosing shortcuts: the command that waits for its keys, and what to tell the user.
+    shortcuts: Option<(Option<&'static str>, String)>,
+    /// What is in the folders beside the one shown, and `reloads` when that was asked for.
+    beside: HashMap<PathBuf, (u32, Vec<Entry>)>,
+    reloads: u32,
+    /// The files to write a note on, and its text.
+    noting: Option<(Vec<PathBuf>, String)>,
     typing_path: Option<String>,
     /// Letters typed to jump to a file, and when the last one was.
     jump: (String, Instant),
@@ -284,6 +495,8 @@ pub struct App {
     focus_filter: bool,
     had_focus: bool,
     frosted: bool,
+    /// Windows opens folders in this app.
+    default: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -291,7 +504,8 @@ pub struct App {
 impl App {
     #[cfg(test)]
     fn new(ctx: &egui::Context, start: Option<PathBuf>, frosted: bool) -> Self {
-        App::with(ctx, start, frosted, Settings::default())
+        // The bars would read the whole drive the tests run on.
+        App::with(ctx, start, frosted, Settings { bars: false, ..Default::default() })
     }
 
     /// Opens `start`, or else the tabs from last time.
@@ -319,9 +533,15 @@ impl App {
         if starts.is_empty() {
             starts.push(places.first().map_or_else(|| "C:\\".into(), |p| p.2.clone()));
         }
+        // Which folders are in them is read below.
+        let tree = set.open.iter().map(|p| (p.clone(), vec![])).collect();
+        let sides = set.split;
         let mut app = App {
             tabs: vec![],
             active: 0,
+            split: None,
+            side: 0,
+            focused: true,
             next_id: 0,
             kept: (None, set.clone()),
             set,
@@ -329,7 +549,7 @@ impl App {
             thumbs: Default::default(),
             sizes: HashMap::new(),
             space: HashMap::new(),
-            tree: HashMap::new(),
+            tree,
             counts: HashMap::new(),
             side_scroll: 0.0,
             side_height: 0.0,
@@ -339,6 +559,10 @@ impl App {
             undoing: false,
             renaming: None,
             renaming_many: None,
+            shortcuts: None,
+            beside: HashMap::new(),
+            reloads: 0,
+            noting: None,
             typing_path: None,
             jump: (String::new(), Instant::now()),
             zipping: 0,
@@ -356,11 +580,13 @@ impl App {
             focus_filter: false,
             had_focus: true,
             frosted,
+            default: start::is_default(),
             tx,
             rx,
         };
         starts.into_iter().for_each(|path| app.new_tab(ctx, path));
         app.active = active.min(app.tabs.len() - 1);
+        app.split = sides.and_then(|s| Some([app.tabs.get(s[0])?.id, app.tabs.get(s[1])?.id])).filter(|s| s[0] != s[1] && s.contains(&app.tabs[app.active].id));
         app.look_at_drives(ctx);
         app.grow_all(ctx);
         app
@@ -370,6 +596,11 @@ impl App {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let Ok(RawWindowHandle::Win32(window)) = cc.window_handle().map(|h| h.as_raw()) else { return };
         self.hwnd = window.hwnd.get();
+        let (tx, ctx) = (self.tx.clone(), cc.egui_ctx.clone());
+        start::listen(self.hwnd, move |folder| {
+            let _ = tx.send(Msg::Show(folder));
+            ctx.request_repaint();
+        });
         let (tx, ctx) = (self.tx.clone(), cc.egui_ctx.clone());
         let accepted = drag::accept(self.hwnd, self.zones.clone(), move |dropped| {
             if let Some(d) = dropped {
@@ -386,7 +617,13 @@ impl App {
         self.next_id += 1;
         self.tabs.push(Tab {
             id: self.next_id,
+            view: self.set.view_of(&path),
+            packed: archive::split(&path),
             path,
+            dig: None,
+            notes: HashMap::new(),
+            stop: Stop::default(),
+            sections: vec![],
             back: vec![],
             forward: vec![],
             entries: vec![],
@@ -396,6 +633,8 @@ impl App {
             roots: vec![],
             only: Only::default(),
             space: false,
+            measured: false,
+            resized: false,
             total: 0,
             stale: false,
             listed: Instant::now(),
@@ -414,17 +653,139 @@ impl App {
             took: Duration::ZERO,
             error: None,
         });
-        self.active = self.tabs.len() - 1;
+        self.front(self.tabs.len() - 1);
         self.reload(ctx, self.active);
     }
 
+    /// Brings a tab to the front, on the side that is in use.
+    fn front(&mut self, index: usize) {
+        let new = self.tabs[index].id;
+        if let Some(sides) = &mut self.split
+            && !sides.contains(&new)
+        {
+            let old = self.tabs.get(self.active).map(|t| t.id);
+            sides[(Some(sides[1]) == old) as usize] = new;
+        }
+        self.active = index;
+    }
+
+    /// The tab on the other side.
+    fn other(&self) -> Option<usize> {
+        let here = self.tabs[self.active].id;
+        let other = self.split?.into_iter().find(|id| *id != here)?;
+        self.tabs.iter().position(|t| t.id == other)
+    }
+
+    /// Shows this folder another way from now on.
+    fn change_view(&mut self, view: View) {
+        let path = self.tabs[self.active].path.clone();
+        self.set.set_view(&path, view);
+        for tab in self.tabs.iter_mut().filter(|t| t.path == path) {
+            tab.look(view);
+        }
+    }
+
+    /// Starts to look into the files of the folder in front.
+    fn dig(&mut self, ctx: &egui::Context) {
+        let hidden = self.set.hidden;
+        let tab = &mut self.tabs[self.active];
+        let Some(dig) = tab.digs() else { return };
+        tab.load += 1;
+        tab.stop = Stop::default();
+        tab.entries.clear();
+        tab.notes.clear();
+        tab.selected.clear();
+        tab.apply_filter();
+        (tab.cursor, tab.anchor, tab.total) = (0, 0, 0);
+        let text = tab.filter.trim().to_owned();
+        tab.loading = dig != Dig::Text || !text.is_empty();
+        if !tab.loading {
+            return;
+        }
+        let labeled: Vec<PathBuf> = self.set.labels.iter().filter(|l| dig == Dig::Label(l.1.0)).map(|l| l.0.clone()).collect();
+        let (id, load, path, stop) = (tab.id, tab.load, tab.path.clone(), tab.stop.0.clone());
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if dig == Dig::Text {
+                // The next letter usually comes before this is over.
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let start = Instant::now();
+            let stop = || stop.load(Relaxed);
+            let tell = |found: Vec<dig::Found>| {
+                let found = found.into_iter().filter_map(|f| {
+                    let (path, note) = match f {
+                        dig::Found::Line(path, line) => (path, (0, line)),
+                        dig::Found::Same(path, group) => (path, (group, String::new())),
+                    };
+                    Some((ops::found(path)?, note))
+                }).collect();
+                let _ = tx.send(Msg::Dug(id, load, found, None));
+                ctx.request_repaint();
+            };
+            match dig {
+                _ if stop() => return,
+                Dig::Text => dig::text(&path, &text, hidden, &stop, &tell),
+                Dig::Same => dig::same(&path, hidden, &stop, &tell),
+                Dig::Label(_) => {
+                    let found = ops::found_all(labeled).into_iter().map(|e| (e, (0, String::new()))).collect();
+                    let _ = tx.send(Msg::Dug(id, load, found, None));
+                }
+            }
+            let _ = tx.send(Msg::Dug(id, load, vec![], Some(start.elapsed())));
+            ctx.request_repaint();
+        });
+    }
+
+    /// What is in a folder next to the one shown, as far as that is known.
+    /// shortcut: changes in there only show at the next click or refresh; watch those folders too if that is missed
+    fn beside(&mut self, ctx: &egui::Context, path: &Path) {
+        if self.beside.get(path).is_some_and(|b| b.0 == self.reloads) {
+            return;
+        }
+        if self.beside.len() > 100 {
+            self.beside.retain(|_, b| b.0 == self.reloads);
+        }
+        self.beside.entry(path.to_owned()).or_default().0 = self.reloads;
+        let (tx, ctx, path) = (self.tx.clone(), ctx.clone(), path.to_owned());
+        let (view, hidden) = (self.set.view_of(&path), self.set.hidden);
+        std::thread::spawn(move || {
+            let mut all = ops::list(&path).unwrap_or_default();
+            all.retain(|e| hidden || !e.hidden);
+            ops::sort(&mut all, view.sort, view.descending);
+            let _ = tx.send(Msg::Column(path, all));
+            ctx.request_repaint();
+        });
+    }
+
     fn reload(&mut self, ctx: &egui::Context, index: usize) {
+        self.reloads += 1;
         let tab = &mut self.tabs[index];
+        let dug = tab.digs().is_some();
+        if dug && tab.loading {
+            // Looked at once the search is over.
+            tab.stale = true;
+            return;
+        }
+        tab.stop = Stop::default();
         tab.load += 1;
         tab.loading = true;
         tab.stale = false;
+        tab.resized = false;
         let (id, load, path) = (tab.id, tab.load, tab.path.clone());
-        let (sort, desc, tx, ctx) = (self.set.sort, self.set.descending, self.tx.clone(), ctx.clone());
+        let (sort, desc, tx, ctx) = (tab.view.sort, tab.view.descending, self.tx.clone(), ctx.clone());
+        if dug {
+            // Looking into all files again would take long, so this only sees which are left.
+            let paths: Vec<PathBuf> = tab.entries.iter().map(|e| e.name.clone().into()).collect();
+            let took = tab.took;
+            std::thread::spawn(move || {
+                let entries = ops::found_all(paths);
+                let total = entries.len();
+                let _ = tx.send(Msg::Listed { tab: id, load, took, result: Ok(entries), total });
+                ctx.request_repaint();
+            });
+            return;
+        }
         if tab.search {
             // Without any index yet, the tab stays "loading" until Msg::Indexed.
             let ready: Vec<_> = tab.roots.iter().filter_map(|r| self.indexes.get(r)?.clone()).collect();
@@ -445,7 +806,10 @@ impl App {
             return;
         }
         let folders = self.folders.clone();
-        let space = tab.space.then(|| self.indexes.get(tab.root()).cloned().flatten());
+        let index = self.indexes.get(tab.root()).cloned().flatten();
+        let space = tab.space.then(|| index.clone());
+        let packed = tab.packed.is_some();
+        let bars = index.filter(|_| self.set.bars && !tab.space && !packed);
         std::thread::spawn(move || {
             let changed = {
                 let (tx, ctx) = (tx.clone(), ctx.clone());
@@ -456,10 +820,15 @@ impl App {
             };
             folders.follow(id, load, &path, changed);
             let start = Instant::now();
+            // An archive says how big its folders are.
+            let mut own = HashMap::new();
             let result = ops::list(&path).map_err(|e| e.to_string()).map(|mut e| {
-                if let Some(index) = space {
-                    let inside = index.map(|i| i.space(&path)).unwrap_or_default();
-                    for e in e.iter_mut().filter(|e| e.is_dir) {
+                if packed {
+                    own = e.iter().filter(|e| e.is_dir).map(|e| (e.label.clone(), e.size)).collect();
+                }
+                if let Some(index) = &space {
+                    let inside = index.as_ref().map(|i| i.space(&path)).unwrap_or_default();
+                    for e in e.iter_mut().filter(|e| e.is_dir && !packed) {
                         e.size = inside.get(&e.label).copied().unwrap_or(0);
                     }
                     e.sort_by_key(|e| std::cmp::Reverse(e.size));
@@ -470,6 +839,14 @@ impl App {
             });
             let _ = tx.send(Msg::Listed { tab: id, load, took: start.elapsed(), result, total: 0 });
             ctx.request_repaint();
+            if packed {
+                let _ = tx.send(Msg::Sizes(id, load, own));
+            }
+            // Adding up a big folder takes longer than listing it, so the list doesn't wait.
+            if let Some(index) = bars {
+                let _ = tx.send(Msg::Sizes(id, load, index.space(&path)));
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -581,6 +958,10 @@ impl App {
     fn remember(&mut self) {
         self.set.tabs = self.tabs.iter().map(|t| t.path.clone()).collect();
         self.set.active = self.active;
+        let at = |id| self.tabs.iter().position(|t| t.id == id);
+        self.set.split = self.split.and_then(|s| Some([at(s[0])?, at(s[1])?]));
+        self.set.open = self.tree.keys().cloned().collect();
+        self.set.open.sort();
         if let Some(file) = &self.kept.0
             && self.set != self.kept.1
         {
@@ -611,7 +992,13 @@ impl App {
             egui::vec2(0.0, 10.0)
         };
         tab.entries.clear();
+        tab.measured = false;
         tab.visible.clear();
+        tab.sections.clear();
+        tab.view = self.set.view_of(&tab.path);
+        tab.packed = archive::split(&tab.path);
+        tab.dig = None;
+        tab.notes.clear();
         tab.selected.clear();
         tab.filter.clear();
         tab.search = false;
@@ -638,9 +1025,44 @@ impl App {
     /// Remembers something for undo.
     fn did(&mut self, what: &'static str, moves: fileop::Moves) {
         if !moves.is_empty() {
+            self.relabel(what, moves.iter().cloned());
             self.undo.push((what, moves));
             self.redo.clear();
         }
+    }
+
+    /// Labels follow their files. Those of deleted files stay, for if they come back.
+    /// shortcut: only for what this app moves; keep file ids too if labels get lost elsewhere
+    fn relabel(&mut self, what: &str, moves: impl Iterator<Item = (PathBuf, PathBuf)>) {
+        if what == "delete" || self.set.labels.is_empty() {
+            return;
+        }
+        let mut moved = vec![];
+        for (from, to) in moves {
+            let of: Vec<_> = self.set.labels.keys().filter(|p| p.starts_with(&from)).cloned().collect();
+            for path in of {
+                let rest = path.strip_prefix(&from).unwrap_or(&path);
+                let new = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+                moved.extend(self.set.labels.remove(&path).map(|l| (new, l)));
+            }
+        }
+        // Afterwards, as names may be swapped among each other.
+        self.set.labels.extend(moved);
+        self.remember();
+    }
+
+    /// Gets the selected files out of the archive in front.
+    fn take(&mut self, ctx: &egui::Context, then: Then) {
+        let paths = self.tabs[self.active].selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        self.zipping += 1;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Taken(archive::take(&paths).map_err(|e| e.to_string()), then));
+            ctx.request_repaint();
+        });
     }
 
     fn say(&mut self, text: String) {
@@ -661,8 +1083,15 @@ impl App {
                     match result {
                         Ok(entries) => {
                             tab.entered += (tab.entries.is_empty() && !tab.search) as u32;
-                            tab.entries = entries;
+                            let old = std::mem::replace(&mut tab.entries, entries);
                             tab.error = None;
+                            if tab.space {
+                                tab.measured = matches!(self.indexes.get(tab.root()), Some(Some(_)));
+                            } else if tab.measured && !tab.search {
+                                // Shown until the new sizes are in, so the bars don't blink.
+                                let old = old.into_iter().filter(|e| e.is_dir).map(|e| (e.label, e.size)).collect();
+                                tab.resize(&old);
+                            }
                         }
                         Err(e) => {
                             tab.entries.clear();
@@ -677,9 +1106,7 @@ impl App {
                         tab.selected = kept.map(|e| e.name.clone()).collect();
                     }
                     tab.apply_filter();
-                    if let Some(row) = (0..tab.visible.len()).find(|&r| tab.row(r).map(|e| &e.name) == at.as_ref()) {
-                        (tab.cursor, tab.anchor) = (row, row);
-                    }
+                    tab.follow(at);
                     if let Some(name) = tab.reveal.take()
                         && let Some(row) = (0..tab.visible.len()).find(|&r| tab.row(r).is_some_and(|e| e.name == name))
                     {
@@ -696,6 +1123,45 @@ impl App {
                         }
                     }
                 }
+                Msg::Taken(result, then) => {
+                    self.zipping -= 1;
+                    match (result, then) {
+                        (Err(e), _) => self.say(e),
+                        (Ok(paths), Then::Copy) => match ops::clip_write(&paths, false) {
+                            Ok(()) => self.cut = (vec![], ops::clip_version()),
+                            Err(e) => self.say(e.to_string()),
+                        },
+                        (Ok(paths), Then::CopyTo(to)) => self.background(ctx, "move", move || fileop::copy(&paths, &to)),
+                        (Ok(paths), Then::Open) => {
+                            if let [one] = &paths[..] && archive::is_archive(&name_of(one).to_lowercase()) {
+                                self.act(ctx, Act::Go(one.clone()));
+                                continue;
+                            }
+                            // Changes to these would be lost, so programs should say that they can't save.
+                            for path in &paths {
+                                if let Ok(mut rights) = std::fs::metadata(path).map(|m| m.permissions()) {
+                                    rights.set_readonly(true);
+                                    let _ = std::fs::set_permissions(path, rights);
+                                }
+                            }
+                            self.open(ctx, paths);
+                        }
+                    }
+                }
+                Msg::Dug(id, load, found, took) => {
+                    let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && t.load == load) else { continue };
+                    let at = tab.row(tab.cursor).map(|e| e.name.clone());
+                    for (entry, note) in found {
+                        tab.notes.insert(entry.name.clone(), note);
+                        tab.entries.push(entry);
+                    }
+                    tab.total = tab.entries.len();
+                    tab.apply_filter();
+                    tab.follow(at);
+                    if let Some(took) = took {
+                        (tab.loading, tab.took, tab.listed) = (false, took, Instant::now());
+                    }
+                }
                 Msg::Indexed(root, index, done) => {
                     if done {
                         self.indexing.remove(&root);
@@ -709,7 +1175,7 @@ impl App {
                                 true => self.reload(ctx, i),
                                 false => tab.stale = true,
                             }
-                        } else if tab.space && tab.root() == root {
+                        } else if (tab.space || self.set.bars) && tab.root() == root {
                             match first {
                                 true => self.reload(ctx, i),
                                 false => tab.stale = true,
@@ -721,7 +1187,10 @@ impl App {
                     let mut searching = false;
                     for tab in self.tabs.iter_mut().filter(|t| t.space && !t.search && t.root() == root) {
                         searching = true;
-                        tab.stale = true;
+                        tab.resized = true;
+                    }
+                    if self.set.bars {
+                        self.tabs.iter_mut().filter(|t| !t.search && t.root() == root).for_each(|t| t.resized = true);
                     }
                     for tab in self.tabs.iter_mut().filter(|t| t.search && t.roots.contains(&root)) {
                         searching = true;
@@ -757,6 +1226,10 @@ impl App {
                     }
                 }
                 Msg::Dropped(drag::Dropped { paths, to, cut }) => {
+                    if archive::split(&to).is_some() {
+                        self.say(LOCKED.into());
+                        continue;
+                    }
                     self.background(ctx, "move", move || if cut { fileop::move_to(&paths, &to) } else { fileop::copy(&paths, &to) });
                 }
                 Msg::Done(what, Report { result, moved }) => {
@@ -771,6 +1244,7 @@ impl App {
                     self.undoing = false;
                     let back = done.len();
                     if !done.is_empty() {
+                        self.relabel(what, done.iter().map(|m| (m.1.clone(), m.0.clone())));
                         self.redo.push((what, done));
                     }
                     self.say(match result {
@@ -791,6 +1265,7 @@ impl App {
                         Ok(()) => format!("Did the {what} again"),
                     });
                     if !moved.is_empty() {
+                        self.relabel(what, moved.iter().cloned());
                         self.undo.push((what, moved));
                     }
                     self.reload_all(ctx);
@@ -815,6 +1290,19 @@ impl App {
                     }
                 }
                 Msg::Space(space) => self.space = space,
+                Msg::Sizes(id, load, sizes) => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && t.load == load && !t.search) {
+                        tab.measured = true;
+                        tab.resize(&sizes);
+                        if (tab.view.sort == SortBy::Size || tab.view.group == GroupBy::Size) && !tab.space {
+                            // Selection goes by name, but the keyboard position is a row.
+                            let at = tab.row(tab.cursor).map(|e| e.name.clone());
+                            ops::sort(&mut tab.entries, tab.view.sort, tab.view.descending);
+                            tab.apply_filter();
+                            tab.follow(at);
+                        }
+                    }
+                }
                 Msg::Branch(path, Some(count), inside) => {
                     if let Some(old) = self.tree.get_mut(&path) {
                         *old = inside;
@@ -827,8 +1315,21 @@ impl App {
                 }
                 Msg::Inside(path, folders) if path == self.inside.0 => self.inside.1 = Some(folders),
                 Msg::Inside(..) => {}
+                Msg::Column(path, entries) => {
+                    if let Some(b) = self.beside.get_mut(&path) {
+                        b.1 = entries;
+                    }
+                }
                 Msg::Measured(path, size) => drop(self.sizes.insert(path, Some(size))),
                 Msg::Failed(e) => self.say(e),
+                Msg::Show(folder) => {
+                    if let Some(folder) = folder {
+                        match self.tabs.iter().position(|t| t.path == folder && !t.search) {
+                            Some(i) => self.act(ctx, Act::SelectTab(i)),
+                            None => self.act(ctx, Act::NewTab(folder)),
+                        }
+                    }
+                }
             }
         }
     }
@@ -840,11 +1341,12 @@ impl App {
         for i in 0..self.tabs.len() {
             let tab = &self.tabs[i];
             // Adding up a drive for a tab nobody sees can wait.
-            if !tab.stale || tab.loading || (tab.space && i != self.active) {
+            let resized = tab.resized && (i == self.active || self.other() == Some(i)) && ctx.input(|i| i.focused);
+            if !(tab.stale || resized) || tab.loading {
                 continue;
             }
             // A slow folder that never stops changing must not be read nonstop.
-            let pause = PAUSE.max(tab.took * 10) * if tab.space { 6 } else { 1 };
+            let pause = PAUSE.max(tab.took * 10) * if tab.stale { 1 } else if tab.space { 6 } else { 60 };
             let clicked = ctx.input(|i| i.pointer.time_since_last_click()) < PAUSE.as_secs_f32();
             if clicked || tab.listed.elapsed() < pause || egui::Popup::is_any_open(ctx) {
                 ctx.request_repaint_after(if clicked { PAUSE } else { pause });
@@ -854,9 +1356,74 @@ impl App {
         }
     }
 
+    fn open(&self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        ops::in_background(move || {
+            for p in paths {
+                if let Err(e) = ops::open(&p) {
+                    let _ = tx.send(Msg::Failed(e.to_string()));
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+
     fn act(&mut self, ctx: &egui::Context, act: Act) {
         let tab = &mut self.tabs[self.active];
+        if tab.inside() {
+            match act {
+                Act::Cut | Act::Delete | Act::Rename | Act::NewFolder | Act::NewFile | Act::Zip | Act::Zip7 | Act::Unzip | Act::Paste | Act::Properties
+                | Act::FullMenu | Act::Terminal | Act::OpenWith | Act::Dig(Dig::Text | Dig::Same) | Act::Across(true) | Act::Compare => return self.say(LOCKED.into()),
+                Act::Copy => return self.take(ctx, Then::Copy),
+                Act::Open if !tab.entries.iter().any(|e| e.is_dir && tab.selected.contains(&e.name)) => return self.take(ctx, Then::Open),
+                Act::Drag => {
+                    // The mouse is held down meanwhile, so this has to be quick.
+                    const QUICK: u64 = 50 << 20;
+                    let small = tab.packed.as_ref().and_then(|p| std::fs::metadata(&p.0).ok()).is_some_and(|m| m.len() <= QUICK);
+                    if !small {
+                        return self.say("This archive is too big to drag from. Copy the files instead.".into());
+                    }
+                    let out = archive::take(&tab.selected_paths()).map_err(|e| e.to_string());
+                    if let Err(e) = out.and_then(|paths| drag::out(self.hwnd, &paths).map_err(|e| e.message())) {
+                        self.say(e);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match act {
+            Act::Label(color) => {
+                let paths = tab.selected_paths();
+                let has = |p: &PathBuf| self.set.labels.get(p).is_some_and(|l| l.0 == color);
+                let color = if paths.iter().all(has) { 0 } else { color };
+                for path in paths {
+                    let label = self.set.labels.entry(path.clone()).or_default();
+                    label.0 = color;
+                    if *label == (0, String::new()) {
+                        self.set.labels.remove(&path);
+                    }
+                }
+                if matches!(self.tabs[self.active].digs(), Some(Dig::Label(_))) {
+                    self.dig(ctx);
+                }
+            }
+            Act::Note => {
+                let paths = tab.selected_paths();
+                let old = paths.iter().find_map(|p| self.set.labels.get(p)).map_or(String::new(), |l| l.1.clone());
+                if !paths.is_empty() {
+                    self.noting = Some((paths, old));
+                }
+            }
+            Act::Map => self.set.map = !self.set.map,
+            Act::UnzipAll => {
+                let Some((path, _)) = tab.packed.clone() else { return };
+                if let Some(dir) = path.parent() {
+                    self.act(ctx, Act::Go(dir.to_owned()));
+                }
+                self.tabs[self.active].selected = HashSet::from([path.into_os_string()]);
+                self.act(ctx, Act::Unzip);
+            }
             Act::Go(path) => {
                 if tab.search && path == tab.path {
                     self.act(ctx, Act::Search(false));
@@ -894,7 +1461,72 @@ impl App {
                 self.set.all_drives = all;
                 self.act(ctx, Act::Search(true));
             }
-            Act::Query => self.reload(ctx, self.active),
+            Act::Query => match tab.digs() {
+                Some(Dig::Text) => self.dig(ctx),
+                Some(_) => tab.apply_filter(),
+                None => self.reload(ctx, self.active),
+            },
+            Act::Dig(dig) => {
+                let text = if dig == Dig::Text { std::mem::take(&mut tab.filter) } else { String::new() };
+                let path = tab.path.clone();
+                self.show(ctx, path);
+                let tab = &mut self.tabs[self.active];
+                (tab.search, tab.dig, tab.filter) = (true, Some(dig), text);
+                tab.roots.clear();
+                let id = tab.id;
+                self.folders.leave(id);
+                self.focus_filter = dig == Dig::Text;
+                self.dig(ctx);
+            }
+            Act::Extras => {
+                tab.selected = tab.sections.iter().flat_map(|s| &tab.visible[s.first + 1..s.first + s.count]).map(|&i| tab.entries[i].name.clone()).collect();
+            }
+            Act::Split if self.split.is_some() => self.split = None,
+            Act::Split => {
+                let (left, path) = (self.active, tab.path.clone());
+                if self.tabs.len() == 1 {
+                    self.new_tab(ctx, path);
+                    self.active = left;
+                }
+                self.act(ctx, Act::Beside(if left + 1 < self.tabs.len() { left + 1 } else { left - 1 }));
+            }
+            Act::Beside(i) if i != self.active => self.split = Some([self.tabs[self.active].id, self.tabs[i].id]),
+            Act::Beside(_) => {}
+            Act::OtherSide => self.active = self.other().unwrap_or(self.active),
+            Act::Across(cut) => {
+                let paths = tab.selected_paths();
+                let Some(other) = self.other().map(|i| &self.tabs[i]) else { return };
+                if other.search {
+                    return self.say("Open a folder on the other side first".into());
+                }
+                let to = other.path.clone();
+                if other.inside() {
+                    return self.say(LOCKED.into());
+                }
+                if self.tabs[self.active].inside() {
+                    return self.take(ctx, Then::CopyTo(to));
+                }
+                if !paths.is_empty() {
+                    self.background(ctx, "move", move || if cut { fileop::move_to(&paths, &to) } else { fileop::copy(&paths, &to) });
+                }
+            }
+            Act::Compare => {
+                let Some(other) = self.other() else { return };
+                if self.tabs[self.active].search || self.tabs[other].search {
+                    return self.say("Open a folder on both sides first".into());
+                }
+                let [here, there] = [(self.active, other), (other, self.active)].map(|(a, b)| self.tabs[a].newer(&self.tabs[b]));
+                self.say(match (here.len(), there.len()) {
+                    (0, 0) => "Both sides have the same files".into(),
+                    (a, b) => format!("Selected what is new or newer: {a} on this side, {b} on the other"),
+                });
+                self.tabs[self.active].selected = here;
+                self.tabs[other].selected = there;
+            }
+            Act::MovePin(from, to) => {
+                let pin = self.set.pins.remove(from);
+                self.set.pins.insert(to, pin);
+            }
             Act::Only(only) => {
                 tab.only = only;
                 (tab.cursor, tab.anchor, tab.scroll_to_cursor) = (0, 0, true);
@@ -909,12 +1541,25 @@ impl App {
             }
             Act::Space(on) => {
                 tab.space = on;
+                tab.measured = false;
                 tab.entered += 1;
                 (tab.cursor, tab.anchor, tab.scroll_to_cursor) = (0, 0, true);
                 if on {
                     self.measure_drive(ctx, false);
                 }
                 self.reload(ctx, self.active);
+            }
+            Act::Default => match start::set_default(!self.default) {
+                Ok(()) => {
+                    self.default = !self.default;
+                    self.say(if self.default { "Windows now opens folders here." } else { "Windows opens folders in Explorer again." }.into());
+                }
+                Err(e) => self.say(format!("Couldn't change what opens folders: {e}")),
+            },
+            Act::Bars => {
+                self.set.bars = !self.set.bars;
+                self.tabs.iter_mut().for_each(|t| t.measured = t.space);
+                self.reload_all(ctx);
             }
             Act::Biggest => {
                 self.act(ctx, Act::Scope(Some(false)));
@@ -952,56 +1597,76 @@ impl App {
             Act::NewTab(path) => self.new_tab(ctx, path),
             Act::SelectTab(i) => {
                 let i = i.min(self.tabs.len() - 1);
-                self.tabs[i].from = egui::vec2(if i < self.active { -28.0 } else { 28.0 }, 0.0);
-                self.active = i;
+                if self.other() != Some(i) {
+                    self.tabs[i].from = egui::vec2(if i < self.active { -28.0 } else { 28.0 }, 0.0);
+                }
+                self.front(i);
             }
             Act::CloseTab(i) => {
                 if self.tabs.len() == 1 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
+                let other = self.other().map(|o| self.tabs[o].id);
                 let id = self.tabs.remove(i).id;
                 self.folders.leave(id);
+                if self.split.is_some_and(|s| s.contains(&id)) {
+                    self.split = None;
+                    if i == self.active && let Some(left) = self.tabs.iter().position(|t| Some(t.id) == other) {
+                        self.active = left;
+                        return;
+                    }
+                }
                 if self.active > i || self.active == self.tabs.len() {
                     self.active -= 1;
                 }
             }
             Act::Refresh => {
                 self.refreshes += 1;
-                if tab.search {
+                if tab.digs().is_some() {
+                    self.dig(ctx);
+                } else if tab.search {
                     self.search_in(ctx, true);
                 } else if tab.space {
                     self.measure_drive(ctx, true);
+                } else if self.set.bars {
+                    let root = tab.root().to_path_buf();
+                    if self.indexes.contains_key(&root) {
+                        self.index(ctx, root, false);
+                    }
                 }
                 self.reload_all(ctx);
             }
             Act::Sort(by) => {
-                self.set.descending = self.set.sort == by && !self.set.descending;
-                self.set.sort = by;
-                for tab in &mut self.tabs {
-                    ops::sort(&mut tab.entries, by, self.set.descending);
-                    tab.apply_filter();
-                }
+                let view = View { sort: by, descending: tab.view.sort == by && !tab.view.descending, ..tab.view };
+                self.change_view(view);
+            }
+            Act::Group(group) => {
+                let view = View { group, ..tab.view };
+                self.change_view(view);
+            }
+            Act::Everywhere => {
+                let view = tab.view;
+                self.set.view = view;
+                self.set.views.clear();
+                self.tabs.iter_mut().for_each(|t| t.look(view));
+                self.say("All folders now look like this one".into());
+            }
+            Act::Compact => {
+                self.set.compact = !self.set.compact;
+                self.tabs.iter_mut().for_each(|t| t.scroll_to_cursor = true);
             }
             Act::Open => {
                 let paths = tab.selected_paths();
                 if let [path] = &paths[..]
-                    && tab.entries.iter().any(|e| e.is_dir && tab.selected.contains(&e.name))
+                    && tab.entries.iter().any(|e| (e.is_dir || archive::is_archive(&e.lower)) && tab.selected.contains(&e.name))
                 {
                     return self.act(ctx, Act::Go(path.clone()));
                 }
                 if paths.len() > 10 {
                     return self.say("Select 10 items or fewer to open them together".into());
                 }
-                let (tx, ctx) = (self.tx.clone(), ctx.clone());
-                ops::in_background(move || {
-                    for p in paths {
-                        if let Err(e) = ops::open(&p) {
-                            let _ = tx.send(Msg::Failed(e.to_string()));
-                            ctx.request_repaint();
-                        }
-                    }
-                });
+                self.open(ctx, paths);
             }
             Act::Copy | Act::Cut => {
                 let paths = tab.selected_paths();
@@ -1122,9 +1787,15 @@ impl App {
                 self.say(if lines.len() == 1 { "Path copied".into() } else { format!("{} paths copied", lines.len()) });
             }
             Act::Grid(on) => {
-                self.set.grid = on;
-                self.tabs.iter_mut().for_each(|t| (t.scroll_to_cursor, t.from) = (true, egui::vec2(0.0, 10.0)));
+                let view = View { grid: on, ..tab.view };
+                self.set.columns = false;
+                self.change_view(view);
             }
+            Act::Columns => {
+                self.set.columns = true;
+                self.tabs.iter_mut().for_each(|t| t.scroll_to_cursor = true);
+            }
+            Act::Shortcuts => self.shortcuts = Some((None, String::new())),
             Act::Preview => self.set.preview = !self.set.preview,
             Act::Dark => self.set.dark = !self.set.dark,
             Act::LookInside(path) => {
@@ -1162,14 +1833,14 @@ impl App {
                     self.say(e.to_string());
                 }
             }
-            Act::Zip | Act::Unzip => {
+            Act::Zip | Act::Zip7 | Act::Unzip => {
                 let (id, paths) = (tab.id, tab.selected_in_order());
-                let jobs = if let Act::Zip = act { vec![paths] } else { paths.into_iter().map(|p| vec![p]).collect() };
+                let jobs = if let Act::Zip | Act::Zip7 = act { vec![paths] } else { paths.into_iter().map(|p| vec![p]).collect() };
                 self.zipping += jobs.len();
-                let (tx, ctx, zip) = (self.tx.clone(), ctx.clone(), matches!(act, Act::Zip));
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
                 std::thread::spawn(move || {
                     for job in jobs {
-                        let made = if zip { archive::pack(&job) } else { archive::unpack(&job[0]) };
+                        let made = if let Act::Unzip = act { archive::unpack(&job[0]) } else { archive::pack(&job, matches!(act, Act::Zip7)) };
                         let _ = tx.send(Msg::Made(id, made.map_err(|e| e.to_string())));
                         ctx.request_repaint();
                     }
@@ -1182,16 +1853,28 @@ impl App {
             }
             // This frame, one without our menu, and the one it opens in.
             Act::FullMenu => self.full_menu_in = 3,
-            Act::RenameMany(pattern) => {
+            Act::RenameMany(naming) => {
                 let Some((paths, _)) = self.renaming_many.take() else { return };
                 let mut moves = vec![];
-                for (path, name) in ops::new_names(&paths, &pattern) {
-                    match ops::rename(&path, &name) {
-                        Ok(new) => moves.push((path, new)),
-                        Err(e) => {
-                            self.say(format!("Stopped at {}: {e}", name_of(&path)));
-                            break;
+                let mut left = ops::new_names(&paths, &naming);
+                // A name may only become free once another file has its new one, so what fails gets another turn.
+                loop {
+                    let (count, mut failed) = (left.len(), None);
+                    left.retain(|(path, name)| match ops::rename(path, name) {
+                        Ok(new) => {
+                            self.tabs[self.active].renamed(path, &new);
+                            moves.push((path.clone(), new));
+                            false
                         }
+                        Err(e) => {
+                            failed.get_or_insert_with(|| format!("{}: {e}", name_of(path)));
+                            true
+                        }
+                    });
+                    let Some(failed) = failed else { break };
+                    if left.len() == count {
+                        self.say(if count == 1 { format!("Not renamed: {failed}") } else { format!("{count} not renamed, first {failed}") });
+                        break;
                     }
                 }
                 // Undone last first, as a name may have become free only along the way.
@@ -1209,7 +1892,7 @@ impl App {
                 if let [path] = &tab.selected_paths()[..] {
                     self.renaming = Some((path.clone(), name_of(path)));
                 } else if !tab.selected.is_empty() {
-                    self.renaming_many = Some((tab.selected_in_order(), "* #".into()));
+                    self.renaming_many = Some((tab.selected_in_order(), ops::Naming { pattern: "* #".into(), replace: false, find: String::new(), with: String::new() }));
                 }
             }
             Act::NewFolder | Act::NewFile => match if let Act::NewFile = act { ops::new_file(&tab.path) } else { ops::new_folder(&tab.path) } {
@@ -1225,12 +1908,78 @@ impl App {
         }
     }
 
+    /// Does what a shortcut stands for.
+    fn command(&mut self, command: &str, acts: &mut Vec<Act>) {
+        let tab = &self.tabs[self.active];
+        if tab.selected.is_empty() && matches!(command, "zip" | "7z" | "unzip" | "note") {
+            return;
+        }
+        acts.push(match command {
+            "Ctrl T" => Act::NewTab(tab.path.clone()),
+            "Ctrl W" => Act::CloseTab(self.active),
+            "Alt Left" => Act::Back,
+            "Alt Right" => Act::Forward,
+            "Alt Up" => Act::Up,
+            "Ctrl L" => Act::TypePath,
+            "Ctrl F" => return self.focus_filter = true,
+            "Ctrl Shift F" => Act::Search(true),
+            "F5" => Act::Refresh,
+            "Ctrl 1" => Act::Grid(false),
+            "Ctrl 2" => Act::Grid(true),
+            "Ctrl 3" => Act::Columns,
+            "Ctrl \\" => Act::Split,
+            "F6" => Act::OtherSide,
+            "Ctrl H" => Act::Hidden,
+            "Ctrl D" => Act::Dark,
+            "Ctrl Shift N" => Act::NewFolder,
+            "Ctrl Shift C" => Act::CopyPath,
+            "F2" => Act::Rename,
+            "Del" => Act::Delete,
+            "Alt Enter" => Act::Properties,
+            "Ctrl Z" => Act::Undo,
+            "Ctrl Y" => Act::Redo,
+            "new file" => Act::NewFile,
+            "terminal" => Act::Terminal,
+            "zip" => Act::Zip,
+            "7z" => Act::Zip7,
+            "unzip" => Act::Unzip,
+            "note" => Act::Note,
+            "copy across" if self.split.is_some() => Act::Across(false),
+            "move across" if self.split.is_some() => Act::Across(true),
+            "space" => Act::Space(!tab.space),
+            "small rows" => Act::Compact,
+            "windows menu" => Act::FullMenu,
+            _ => return,
+        });
+    }
+
     fn keys(&mut self, ctx: &egui::Context, acts: &mut Vec<Act>) {
         use egui::{Key, Modifiers as M};
+        if let Some((waits @ Some(_), said)) = &mut self.shortcuts {
+            if let Some((held, key)) = keys::pressed(ctx) {
+                let command = waits.unwrap();
+                let changed = match key {
+                    Key::Escape => Ok(()),
+                    Key::Backspace if held.is_none() => Ok(keys::set(&mut self.set.keys, command, String::new())),
+                    _ => keys::change(&mut self.set.keys, command, held, key),
+                };
+                *said = changed.err().unwrap_or_default();
+                if said.is_empty() {
+                    *waits = None;
+                }
+            }
+            return;
+        }
         let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
-        let dialog = self.renaming.is_some() || self.renaming_many.is_some();
+        let dialog = self.shortcuts.is_some() || self.noting.is_some() || self.renaming.is_some() || self.renaming_many.is_some();
         let typing = dialog || ctx.memory(|m| m.focused()).is_some();
-        if hit(M::CTRL | M::SHIFT, Key::C) && !typing { acts.push(Act::CopyPath) }
+        let busy = typing || egui::Popup::is_any_open(ctx);
+        for (command, _, anywhere) in keys::ALL {
+            if !dialog && (anywhere || !busy) && keys::hit(ctx, keys::of(&self.set.keys, command)) {
+                self.command(command, acts);
+            }
+        }
+        if hit(M::CTRL | M::SHIFT, Key::Z) && !busy { acts.push(Act::Redo) }
         for (key, act, text) in [
             (Key::C, Act::Copy, egui::ViewportCommand::RequestCopy),
             (Key::X, Act::Cut, egui::ViewportCommand::RequestCut),
@@ -1243,35 +1992,24 @@ impl App {
         if dialog {
             return;
         }
-        if hit(M::CTRL, Key::L) || hit(M::ALT, Key::D) { acts.push(Act::TypePath) }
-        if hit(M::CTRL, Key::H) { acts.push(Act::Hidden) }
-        if hit(M::CTRL, Key::Num1) { acts.push(Act::Grid(false)) }
-        if hit(M::CTRL, Key::Num2) { acts.push(Act::Grid(true)) }
-        if hit(M::CTRL, Key::D) { acts.push(Act::Dark) }
-        if hit(M::CTRL | M::SHIFT, Key::N) { acts.push(Act::NewFolder) }
+        if hit(M::ALT, Key::D) { acts.push(Act::TypePath) }
         if hit(M::CTRL | M::SHIFT, Key::Tab) { acts.push(Act::SelectTab(self.active.checked_sub(1).unwrap_or(usize::MAX))) }
         if hit(M::CTRL, Key::Tab) { acts.push(Act::SelectTab((self.active + 1) % self.tabs.len())) }
-        let tab_path = self.tabs[self.active].path.clone();
-        if hit(M::CTRL, Key::T) { acts.push(Act::NewTab(tab_path)) }
-        if hit(M::CTRL, Key::W) { acts.push(Act::CloseTab(self.active)) }
-        if hit(M::CTRL | M::SHIFT, Key::F) { acts.push(Act::Search(true)) }
-        if hit(M::CTRL, Key::F) { self.focus_filter = true }
-        if hit(M::ALT, Key::ArrowLeft) { acts.push(Act::Back) }
-        if hit(M::ALT, Key::ArrowRight) { acts.push(Act::Forward) }
-        if hit(M::ALT, Key::ArrowUp) { acts.push(Act::Up) }
-        if hit(M::NONE, Key::F5) { acts.push(Act::Refresh) }
         // The rest would steal typing from a text field or menu.
-        if typing || egui::Popup::is_any_open(ctx) {
+        if busy {
             return;
         }
         let tab = &mut self.tabs[self.active];
         if hit(M::NONE, Key::Backspace) { acts.push(Act::Back) }
-        if hit(M::ALT, Key::Enter) { acts.push(Act::Properties) }
         if hit(M::NONE, Key::Enter) { acts.push(Act::Open) }
-        if hit(M::CTRL | M::SHIFT, Key::Z) || hit(M::CTRL, Key::Y) { acts.push(Act::Redo) }
-        if hit(M::CTRL, Key::Z) { acts.push(Act::Undo) }
-        if hit(M::NONE, Key::F2) { acts.push(Act::Rename) }
-        if hit(M::NONE, Key::Delete) { acts.push(Act::Delete) }
+        if self.set.columns && !tab.search && !tab.space {
+            if hit(M::NONE, Key::ArrowLeft) && tab.path.parent().is_some() { acts.push(Act::Reveal(tab.path.clone())) }
+            let folder = tab.row(tab.cursor).filter(|e| e.is_dir && tab.selected.len() == 1 && tab.selected.contains(&e.name)).map(|e| tab.path.join(&e.name));
+            if hit(M::NONE, Key::ArrowRight) && let Some(folder) = folder {
+                let first = self.beside.get(&folder).and_then(|b| b.1.first()).map(|e| folder.join(&e.name));
+                acts.push(first.map_or(Act::Go(folder), Act::Reveal));
+            }
+        }
         if hit(M::NONE, Key::Escape) { tab.selected.clear() }
         if hit(M::CTRL, Key::A) {
             tab.selected = tab.visible.iter().map(|&i| tab.entries[i].name.clone()).collect();
@@ -1349,6 +2087,19 @@ impl App {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
         self.refresh_stale(&ctx);
+        // The size bars need the drive read; only once, as it takes a while, and only when
+        // the files are on screen, as it would slow that down.
+        const FIRST: Duration = Duration::from_millis(300);
+        for i in std::iter::once(self.active).chain(self.other()) {
+            let tab = &self.tabs[i];
+            let root = tab.root();
+            if !self.set.bars || self.indexes.contains_key(root) {
+            } else if tab.loading || tab.listed.elapsed() < FIRST {
+                ctx.request_repaint_after(FIRST);
+            } else if ops::local_drives().iter().any(|d| d == root) {
+                self.index(&ctx, root.to_path_buf(), false);
+            }
+        }
         // Picks up changes made in other apps while this window was in the background.
         let focus = ctx.input(|i| i.focused);
         if focus && !self.had_focus {
@@ -1377,6 +2128,19 @@ fn glass(dark: bool) -> window_vibrancy::Color {
 }
 
 fn main() -> eframe::Result {
+    let arg = std::env::args_os().nth(1);
+    if arg.as_deref().is_some_and(|a| a == "--default") {
+        let failed = start::set_default(std::env::args_os().nth(2).is_some_and(|a| a == "on")).is_err();
+        std::process::exit(failed as i32);
+    }
+    let start = arg.as_deref().and_then(start::folder);
+    start::update();
+    if start::hand_over(start.as_deref()) {
+        return Ok(());
+    }
+    // Windows starts us inside the folder to open, which would keep it from being deleted.
+    let _ = std::env::set_current_dir(std::env::temp_dir());
+    std::thread::spawn(archive::clear_temp);
     let file = Settings::file();
     let set = file.as_ref().map(Settings::load).unwrap_or_default();
     let options = eframe::NativeOptions {
@@ -1394,7 +2158,6 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("file-manager", options, Box::new(|cc| {
         let frosted = window_vibrancy::apply_acrylic(cc, Some(glass(set.dark))).is_ok();
-        let start = std::env::args_os().nth(1).and_then(|a| std::path::absolute(a).ok());
         let mut app = App::with(&cc.egui_ctx, start, frosted, set);
         // Unlike the setting, so the first frame sets it up.
         app.glass_dark = !app.set.dark;
@@ -1612,7 +2375,7 @@ mod tests {
         s.key(Key::D, Modifiers::CTRL);
         s.settle();
         s.key(Key::D, Modifiers::CTRL);
-        assert!(!s.app.set.grid && !s.app.set.dark);
+        assert!(!s.app.tabs[0].view.grid && !s.app.set.dark);
 
         let ctx = s.ctx.clone();
         std::fs::write(dir.join("sub/big"), vec![0; 5000]).unwrap();
@@ -1684,6 +2447,22 @@ mod tests {
         let rows = s.rows().iter().map(|r| r.to_string()).collect::<Vec<_>>();
         assert_eq!(rows[..2], ["big", "sub"]);
         assert_eq!(s.app.tabs[0].entries[0].size, 90_000);
+        // The bars alone fill in the sizes, and leave the order as it is.
+        s.app.act(&ctx, Act::Space(false));
+        s.app.act(&ctx, Act::Bars);
+        s.wait(|a| a.tabs[0].measured);
+        let size = |s: &Sim, name: &str| s.app.tabs[0].entries.iter().find(|e| e.label == name).unwrap().size;
+        assert_eq!((size(&s, "big"), size(&s, "sub")), (90_000, 7000));
+        s.app.act(&ctx, Act::Sort(SortBy::Size));
+        s.wait(|a| a.tabs[0].entries[0].label == "sub");
+        s.app.act(&ctx, Act::Sort(SortBy::Name));
+        s.app.act(&ctx, Act::Go(dir.join("sub")));
+        s.wait(|a| a.tabs[0].measured && a.tabs[0].entries[0].size == 7000);
+        s.app.act(&ctx, Act::Back);
+        s.app.act(&ctx, Act::Bars);
+        s.app.act(&ctx, Act::Space(true));
+        s.settle();
+
         // It stays on while walking around, and off gives the usual order back.
         s.app.act(&ctx, Act::Go(dir.join("sub")));
         s.settle();
@@ -1744,7 +2523,7 @@ mod tests {
         s.frame(Modifiers::NONE, vec![]);
         assert_eq!(s.app.renaming_many.as_ref().unwrap().0.len(), 3);
         // Each new name is the old name of the next file, which works only from the top.
-        s.app.renaming_many.as_mut().unwrap().1 = "trip #".into();
+        s.app.renaming_many.as_mut().unwrap().1.pattern = "trip #".into();
         s.key(Key::Enter, Modifiers::NONE);
         s.settle();
         let (old, new) = (["sub", "a.txt", "b.txt", "c.txt"], ["sub", "trip 1.txt", "trip 2.txt", "trip 3.txt"]);
@@ -1998,5 +2777,384 @@ mod tests {
         s.settle();
         assert_eq!((s.app.tabs[0].entries.len(), s.app.tabs[0].total), (0, 0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn groups_and_remembers_views() {
+        let (mut s, dir) = Sim::new("groups");
+        let ctx = s.ctx.clone();
+        std::fs::write(dir.join("pic.png"), "x").unwrap();
+        s.app.act(&ctx, Act::Refresh);
+        s.settle();
+        s.app.act(&ctx, Act::Group(GroupBy::Kind));
+        s.settle();
+        let names: Vec<_> = s.app.tabs[0].sections.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Folders  ·  1", "Pictures  ·  1", "Documents  ·  3"]);
+        assert_eq!(s.rows(), ["sub", "pic.png", "a.txt", "b.txt", "c.txt"]);
+        // Below the third heading, so the third file is 2 rows and 3 headings down.
+        let pos = pos2(400.0, 147.0 + 2.0 * 34.0 + 3.0 * 32.0);
+        s.frame(Modifiers::NONE, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            s.frame(Modifiers::NONE, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        assert_eq!(s.picked(), ["a.txt"]);
+        // In the grid each group starts on a line of its own.
+        s.app.act(&ctx, Act::Grid(true));
+        s.settle();
+        let (lines, _, _) = s.app.tabs[0].lines(100.0, 0.0, 9999.0);
+        assert_eq!(lines.iter().map(|l| (l.0, l.1.as_ref().ok().copied())).collect::<Vec<_>>(), [(0.0, None), (32.0, Some(0)), (132.0, None), (164.0, Some(1)), (264.0, None), (296.0, Some(2))]);
+        // Another folder keeps the usual view, and this one is as it was left.
+        s.app.act(&ctx, Act::Go(dir.join("sub")));
+        assert_eq!(s.app.tabs[0].view, s.app.set.view);
+        s.app.act(&ctx, Act::Back);
+        s.settle();
+        assert!(s.app.tabs[0].view.grid && s.app.tabs[0].sections.len() == 3);
+        s.app.act(&ctx, Act::Everywhere);
+        s.app.act(&ctx, Act::Go(dir.join("sub")));
+        assert!(s.app.tabs[0].view.grid && s.app.set.views.is_empty());
+        s.app.act(&ctx, Act::Compact);
+        s.settle();
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn looks_into_files() {
+        let (mut s, dir) = Sim::new("dig");
+        let ctx = s.ctx.clone();
+        std::fs::write(dir.join("sub/note.txt"), "one\nthe hidden word\n").unwrap();
+        std::fs::write(dir.join("sub/copy.txt"), "a.txt").unwrap();
+        s.app.act(&ctx, Act::Dig(Dig::Text));
+        s.settle();
+        assert_eq!(s.rows().len(), 0);
+        s.text("HIDDEN");
+        s.wait(|a| !a.tabs[0].loading && !a.tabs[0].entries.is_empty());
+        assert_eq!(s.rows(), ["note.txt"]);
+        assert_eq!(s.app.tabs[0].notes.values().next().unwrap().1, "the hidden word");
+        // Reading again only drops what is gone.
+        s.app.reload_all(&ctx);
+        s.wait(|a| !a.tabs[0].loading);
+        assert_eq!(s.rows(), ["note.txt"]);
+
+        s.app.act(&ctx, Act::Dig(Dig::Same));
+        s.wait(|a| !a.tabs[0].loading);
+        s.settle();
+        let mut rows = s.rows();
+        rows.sort();
+        assert_eq!(rows, ["a.txt", "copy.txt"]);
+        s.app.act(&ctx, Act::Extras);
+        assert_eq!(s.app.tabs[0].selected.len(), 1);
+        let extra = s.app.tabs[0].selected_paths().remove(0);
+        std::fs::remove_file(extra).unwrap();
+        s.app.reload_all(&ctx);
+        s.wait(|a| !a.tabs[0].loading);
+        assert_eq!(s.rows().len(), 0);
+        s.app.act(&ctx, Act::Back);
+        s.settle();
+        assert!(!s.app.tabs[0].search && s.rows().contains(&"sub"));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_sides() {
+        let (mut s, dir) = Sim::new("sides");
+        let ctx = s.ctx.clone();
+        s.key(Key::Backslash, Modifiers::CTRL);
+        s.settle();
+        assert_eq!((s.app.tabs.len(), s.app.active, s.app.other()), (2, 0, Some(1)));
+        // A click on the other side makes it the one in use, and keys go there.
+        let click = |s: &mut Sim, x: f32, y: f32| {
+            let pos = pos2(x, y);
+            s.frame(Modifiers::NONE, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                s.frame(Modifiers::NONE, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+        };
+        // 42 lower than usual, as the search box is on its own line.
+        click(&mut s, 720.0, 147.0 + 42.0 + 34.0);
+        assert_eq!((s.app.active, s.picked()), (1, vec!["a.txt".to_owned()]));
+        assert!(s.app.tabs[0].selected.is_empty());
+        click(&mut s, 300.0, 147.0 + 42.0 + 68.0);
+        assert_eq!((s.app.active, s.picked()), (0, vec!["b.txt".to_owned()]));
+        s.key(Key::F6, Modifiers::NONE);
+        s.app.act(&ctx, Act::Go(dir.join("sub")));
+        s.settle();
+        assert_eq!((s.app.active, &s.app.tabs[1].path, &s.app.tabs[0].path), (1, &dir.join("sub"), &dir));
+        // A third tab takes the place of the side in use.
+        s.app.act(&ctx, Act::NewTab(dir.join("sub")));
+        assert_eq!(s.app.other(), Some(0));
+        s.app.act(&ctx, Act::SelectTab(1));
+        assert_eq!((s.app.other(), s.app.active), (Some(0), 1));
+
+        // An old and a missing file differ; a newer one there does not count here.
+        let old = std::time::SystemTime::now() - Duration::from_secs(9000);
+        for (file, f) in [("sub/a.txt", "a.txt"), ("b.txt", "b.txt")] {
+            std::fs::write(dir.join("sub").join(f), "other").unwrap();
+            std::fs::File::options().write(true).open(dir.join(file)).unwrap().set_modified(old).unwrap();
+        }
+        s.app.act(&ctx, Act::Refresh);
+        s.settle();
+        s.app.act(&ctx, Act::Compare);
+        assert_eq!(s.picked(), ["b.txt"]);
+        s.app.act(&ctx, Act::OtherSide);
+        assert_eq!(s.picked(), ["a.txt", "c.txt", "sub"]);
+
+        s.app.remember();
+        assert_eq!(s.app.set.split, Some([0, 1]));
+        s.app.act(&ctx, Act::CloseTab(0));
+        assert!(s.app.split.is_none() && s.app.tabs[s.app.active].path == dir.join("sub"));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn moves_pins_and_keeps_the_tree() {
+        let (mut s, dir) = Sim::new("pins");
+        let ctx = s.ctx.clone();
+        for p in ["", "sub"] {
+            s.app.act(&ctx, Act::Pin(dir.join(p)));
+        }
+        s.app.act(&ctx, Act::MovePin(1, 0));
+        assert_eq!(s.app.set.pins, [dir.join("sub"), dir.join("")]);
+        s.app.act(&ctx, Act::Branch(dir.clone()));
+        s.app.remember();
+        let set = s.app.set.clone();
+        s.app = App::with(&ctx, Some(dir.clone()), false, set);
+        s.wait(|a| a.tree.get(&dir).is_some_and(|t| !t.is_empty()));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn walks_into_archives() {
+        let (mut s, dir) = Sim::new("packed");
+        let ctx = s.ctx.clone();
+        std::fs::write(dir.join("sub/in.txt"), "inside").unwrap();
+        let zip = archive::pack(&[dir.join("sub"), dir.join("a.txt")], false).unwrap();
+        s.app.set.preview = true;
+        s.app.act(&ctx, Act::Refresh);
+        s.settle();
+        s.app.tabs[0].selected = HashSet::from([zip.file_name().unwrap().to_owned()]);
+        s.key(Key::Enter, Modifiers::NONE);
+        s.settle();
+        assert_eq!((&s.app.tabs[0].path, s.app.tabs[0].inside(), s.rows()), (&zip, true, vec!["sub", "a.txt"]));
+        s.wait(|a| a.tabs[0].measured && a.tabs[0].entries.iter().any(|e| e.is_dir && e.size == 6));
+        // Nothing may change in there, and nothing may be dropped on it.
+        s.app.tabs[0].selected = HashSet::from(["a.txt".into()]);
+        for act in [Act::Delete, Act::Rename, Act::Cut, Act::NewFolder, Act::Paste, Act::Zip] {
+            s.app.toast = None;
+            s.app.act(&ctx, act);
+            assert_eq!(s.app.toast.take().unwrap().0, LOCKED);
+        }
+        s.settle();
+        assert!(s.app.renaming.is_none() && s.app.zones.borrow().areas.iter().all(|a| a.1.as_ref().is_none_or(|p| !p.starts_with(&zip))));
+
+        // Out of it, to the other side.
+        std::fs::create_dir(dir.join("to")).unwrap();
+        s.app.act(&ctx, Act::NewTab(dir.join("to")));
+        s.app.act(&ctx, Act::SelectTab(0));
+        s.app.act(&ctx, Act::Beside(1));
+        s.app.tabs[0].selected = HashSet::from(["sub".into()]);
+        s.app.act(&ctx, Act::Across(false));
+        let copied = dir.join("to/sub/in.txt");
+        s.wait(|a| a.zipping == 0 && copied.exists());
+        s.app.act(&ctx, Act::Split);
+        s.app.act(&ctx, Act::Go(zip.join("sub")));
+        s.settle();
+        assert_eq!(s.rows(), ["in.txt"]);
+        s.key(Key::ArrowDown, Modifiers::NONE);
+        s.settle();
+        s.app.act(&ctx, Act::Up);
+        s.app.act(&ctx, Act::Up);
+        s.settle();
+        assert!(!s.app.tabs[0].inside() && s.rows().contains(&"b.txt"));
+        s.wait(|_| std::fs::read_to_string(&copied).is_ok_and(|t| t == "inside"));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn labels_follow_files() {
+        let (mut s, dir) = Sim::new("labels");
+        let ctx = s.ctx.clone();
+        s.app.tabs[0].selected = HashSet::from(["a.txt".into(), "sub".into()]);
+        s.app.act(&ctx, Act::Label(2));
+        s.app.act(&ctx, Act::Note);
+        s.settle();
+        s.text("mine");
+        s.key(Key::Enter, Modifiers::NONE);
+        s.settle();
+        assert_eq!(s.app.set.labels.get(&dir.join("a.txt")), Some(&(2, "mine".to_owned())));
+        // Also what is in a folder that moves, and two names that are swapped.
+        s.app.set.labels.insert(dir.join("sub/x"), (1, String::new()));
+        s.app.did("move", vec![(dir.join("sub"), dir.join("new")), (dir.join("a.txt"), dir.join("b.txt")), (dir.join("b.txt"), dir.join("a.txt"))]);
+        let keys: Vec<_> = s.app.set.labels.keys().cloned().collect();
+        assert_eq!(keys, [dir.join("b.txt"), dir.join("new"), dir.join("new/x")]);
+        s.app.act(&ctx, Act::Dig(Dig::Label(2)));
+        s.wait(|a| !a.tabs[0].loading);
+        s.settle();
+        assert_eq!(s.rows(), ["b.txt"]);
+        s.app.act(&ctx, Act::Search(false));
+        s.settle();
+        s.app.tabs[0].selected = HashSet::from(["b.txt".into()]);
+        s.app.act(&ctx, Act::Label(2));
+        assert_eq!(s.app.set.labels[&dir.join("b.txt")], (0, "mine".to_owned()));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shows_a_map() {
+        let (mut s, dir) = Sim::new("map");
+        let ctx = s.ctx.clone();
+        std::fs::write(dir.join("sub/big"), vec![0; 90_000]).unwrap();
+        let root = s.app.tabs[0].root().to_path_buf();
+        s.app.indexes.insert(root, Some(Arc::new(search::Index::build(&dir, |_| {}))));
+        s.app.act(&ctx, Act::Space(true));
+        s.app.act(&ctx, Act::Map);
+        s.settle();
+        // Nearly all of the area is the one big folder.
+        let pos = pos2(600.0, 400.0);
+        s.frame(Modifiers::NONE, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            s.frame(Modifiers::NONE, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        assert_eq!(s.picked(), ["sub"]);
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn row_menu_opens_and_labels() {
+        let (mut s, dir) = Sim::new("menu");
+        s.click(1, PointerButton::Secondary, Modifiers::NONE);
+        s.settle();
+        assert!(egui::Popup::is_any_open(&s.ctx) && s.picked() == ["a.txt"]);
+        // Down the menu to the colours, wherever they are.
+        for y in (180..690).step_by(6) {
+            let pos = pos2(424.0, y as f32);
+            s.frame(Modifiers::NONE, vec![Event::PointerMoved(pos)]);
+            s.frame(Modifiers::NONE, vec![]);
+            let under: Vec<_> = s.ctx.viewport(|v| v.interact_widgets.hovered.iter().copied().collect());
+            let tip = under.iter().any(|id| s.ctx.read_response(*id).is_some_and(|r| (r.rect.size() - vec2(24.0, 24.0)).length() < 0.1));
+            if tip {
+                for pressed in [true, false] {
+                    s.frame(Modifiers::NONE, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+                }
+                break;
+            }
+        }
+        s.settle();
+        assert_eq!(s.app.set.labels.get(&dir.join("a.txt")), Some(&(1, String::new())));
+        assert!(!egui::Popup::is_any_open(&s.ctx));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finds_and_replaces_in_names() {
+        let (mut s, dir) = Sim::new("replace");
+        // "a1" can only become "a11" once "a11" is "a1111".
+        for name in ["a1.txt", "a11.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Refresh);
+        s.settle();
+        s.key(Key::A, Modifiers::CTRL);
+        s.app.act(&ctx, Act::Rename);
+        s.app.renaming_many.as_mut().unwrap().1.replace = true;
+        s.settle();
+        s.text("1");
+        s.key(Key::Tab, Modifiers::NONE);
+        s.settle();
+        s.text("11");
+        s.settle();
+        let naming = &s.app.renaming_many.as_ref().unwrap().1;
+        assert_eq!((&*naming.find, &*naming.with), ("1", "11"));
+        s.key(Key::Enter, Modifiers::NONE);
+        s.settle();
+        let read = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_default();
+        assert_eq!((read("a11.txt"), read("a1111.txt")), ("a1.txt".into(), "a11.txt".into()), "{:?}", s.app.toast);
+        assert!(dir.join("b.txt").exists() && s.app.renaming_many.is_none());
+        s.key(Key::Z, Modifiers::CTRL);
+        s.wait(|a| !a.undoing);
+        assert_eq!((read("a1.txt"), read("a11.txt")), ("a1.txt".into(), "a11.txt".into()));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_can_be_chosen() {
+        let (mut s, dir) = Sim::new("keys");
+        let ctx = s.ctx.clone();
+        s.app.act(&ctx, Act::Shortcuts);
+        s.settle();
+        s.app.shortcuts.as_mut().unwrap().0 = Some("Ctrl D");
+        // Taken, so it keeps waiting and nothing happens.
+        s.key(Key::H, Modifiers::CTRL);
+        let (waits, said) = s.app.shortcuts.clone().unwrap();
+        assert!(waits.is_some() && said.contains("Hidden files") && !s.app.set.hidden);
+        s.key(Key::J, Modifiers::ALT);
+        assert_eq!((s.app.set.keys["Ctrl D"].as_str(), s.app.shortcuts.clone().unwrap().0), ("Alt J", None));
+        // The window stays through Esc while it waits, and goes with the next.
+        s.app.shortcuts.as_mut().unwrap().0 = Some("F2");
+        s.key(Key::Escape, Modifiers::NONE);
+        assert!(s.app.shortcuts.is_some());
+        s.app.shortcuts.as_mut().unwrap().0 = Some("F2");
+        s.key(Key::Backspace, Modifiers::NONE);
+        s.key(Key::Escape, Modifiers::NONE);
+        s.settle();
+        assert!(s.app.shortcuts.is_none());
+        s.key(Key::D, Modifiers::CTRL);
+        assert!(!s.app.set.dark);
+        s.key(Key::J, Modifiers::ALT);
+        assert!(s.app.set.dark);
+        s.click(1, PointerButton::Primary, Modifiers::NONE);
+        s.key(Key::F2, Modifiers::NONE);
+        assert!(s.app.renaming.is_none());
+        s.app.set.keys.insert("note".into(), "Ctrl Shift N".into());
+        s.app.set.keys.insert("Ctrl Shift N".into(), String::new());
+        s.key(Key::N, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(s.app.noting.is_some() && !dir.join("New folder").exists());
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shows_columns() {
+        let (mut s, dir) = Sim::new("columns");
+        std::fs::create_dir(dir.join("sub/deep")).unwrap();
+        std::fs::write(dir.join("sub/in.txt"), "").unwrap();
+        s.app.set.preview = false;
+        s.key(Key::Num3, Modifiers::CTRL);
+        s.settle();
+        assert!(s.app.set.columns);
+        s.wait(|a| a.beside.get(dir.parent().unwrap()).is_some_and(|b| !b.1.is_empty()));
+        // Into the folder, down, and out again.
+        s.key(Key::ArrowDown, Modifiers::NONE);
+        s.settle();
+        assert_eq!(s.picked(), ["sub"]);
+        s.wait(|a| a.beside.get(&dir.join("sub")).is_some_and(|b| b.1.len() == 2));
+        s.key(Key::ArrowRight, Modifiers::NONE);
+        s.settle();
+        assert_eq!((&s.app.tabs[0].path, s.picked()), (&dir.join("sub"), vec!["deep".to_owned()]));
+        s.key(Key::ArrowLeft, Modifiers::NONE);
+        s.settle();
+        assert_eq!((&s.app.tabs[0].path, s.picked()), (&dir, vec!["sub".to_owned()]));
+        // A click in the last column, on the second thing in the folder.
+        s.wait(|a| a.beside.get(&dir.join("sub")).is_some_and(|b| b.1.len() == 2));
+        let pos = pos2(1000.0, 97.0 + 34.0 + 17.0);
+        s.frame(Modifiers::NONE, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            s.frame(Modifiers::NONE, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        s.settle();
+        assert_eq!((&s.app.tabs[0].path, s.picked()), (&dir.join("sub"), vec!["in.txt".to_owned()]));
+        s.key(Key::Num1, Modifiers::CTRL);
+        assert!(!s.app.set.columns);
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

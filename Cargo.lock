@@ -952,6 +952,7 @@ name = "file-manager"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "memchr",
  "raw-window-handle",
  "window-vibrancy",
  "windows",

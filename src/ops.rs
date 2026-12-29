@@ -48,11 +48,52 @@ pub enum SortBy {
     Size,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GroupBy {
+    Nothing,
+    Kind,
+    Date,
+    Size,
+}
+
+/// Midnight today, here, as a FILETIME.
+pub fn today() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = (now + 11_644_473_600) * 10_000_000;
+    let [.., hour, minute, second] = local_time(now).unwrap_or_default();
+    now - (hour as u64 * 3600 + minute as u64 * 60 + second as u64) * 10_000_000
+}
+
+/// Which group a file is in: its place among the groups, and its name.
+pub fn group(by: GroupBy, e: &Entry, today: u64, measured: bool) -> (usize, &'static str) {
+    const DAY: u64 = 864_000_000_000;
+    let first = |all: &[(bool, &'static str)]| all.iter().position(|a| a.0).map_or((all.len(), "Other"), |i| (i, all[i].1));
+    match by {
+        GroupBy::Nothing => (0, ""),
+        GroupBy::Kind => crate::search::kind_of(&e.lower, e.is_dir).map_or((usize::MAX, "Other"), |i| (i, crate::search::KINDS[i].name)),
+        GroupBy::Date => {
+            let after = |days| e.modified >= today - days * DAY;
+            first(&[
+                (after(0), "Today"), (after(1), "Yesterday"), (after(7), "Last 7 days"), (after(30), "Last 30 days"),
+                (after(365), "Last 12 months"), (e.modified > 0, "Older"), (true, "No date"),
+            ])
+        }
+        GroupBy::Size => first(&[
+            (e.is_dir && !measured, "Folders"), (e.size >= 1 << 30, "Over 1 GB"), (e.size >= 100 << 20, "100 MB to 1 GB"),
+            (e.size >= 1 << 20, "1 MB to 100 MB"), (e.size > 0, "Under 1 MB"), (true, "Empty"),
+        ]),
+    }
+}
+
 /// Windows returns size, dates and attributes with the listing itself, so
 /// `DirEntry::metadata` costs no extra disk access per file.
 pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
+    let items = match fs::read_dir(dir) {
+        Ok(items) => items,
+        Err(e) => return crate::archive::split(dir).map_or(Err(e), |(archive, folder)| crate::archive::list(&archive, &folder)),
+    };
     let mut out = Vec::new();
-    for item in fs::read_dir(dir)? {
+    for item in items {
         let item = item?;
         // A file deleted mid-listing must not fail the whole folder.
         let Ok(meta) = item.metadata() else { continue };
@@ -75,6 +116,15 @@ fn entry(label: String, name: OsString, meta: &fs::Metadata) -> Entry {
         label,
         lower,
     }
+}
+
+/// Something inside an archive.
+pub fn packed(name: OsString, is_dir: bool, size: u64, modified: Option<std::time::SystemTime>) -> Entry {
+    let label = name.to_string_lossy().into_owned();
+    let lower = label.to_lowercase();
+    let since = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let modified = since.map_or(0, |d| 116_444_736_000_000_000 + (d.as_nanos() / 100) as u64);
+    Entry { sort_key: natural_key(&lower), is_dir, hidden: false, size, modified, name, label, lower }
 }
 
 /// A search result. Its `name` is the full path, and joining a full path to any
@@ -214,7 +264,7 @@ fn wide(s: &OsStr) -> Vec<u16> {
 const LONG: usize = 248;
 
 /// Works at any length, also where Windows has long paths switched off.
-fn wide_long(path: &Path) -> Vec<u16> {
+pub fn wide_long(path: &Path) -> Vec<u16> {
     // The long form takes no "/" or "..".
     let path = &std::path::absolute(path).unwrap_or(path.to_owned());
     let full = wide(path.as_os_str());
@@ -294,9 +344,37 @@ pub fn fresh(dir: &Path, stem: &str, ext: &str, make: impl Fn(&Path) -> io::Resu
     }
 }
 
-/// Names for renaming many files at once: `*` is the old name, `#` a number.
-/// Extensions stay.
-pub fn new_names(paths: &[PathBuf], pattern: &str) -> Vec<(PathBuf, String)> {
+/// How to rename many files at once.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Naming {
+    /// `*` is the old name, `#` a number.
+    pub pattern: String,
+    /// Or instead of the pattern, put `with` wherever `find` is.
+    pub replace: bool,
+    pub find: String,
+    pub with: String,
+}
+
+/// Capitals make no difference in what is found.
+fn replace(text: &str, find: &str, with: &str) -> String {
+    let find: Vec<char> = find.chars().collect();
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let (mut out, mut left) = (String::new(), text);
+    while let Some(c) = left.chars().next() {
+        let mut next = left.char_indices();
+        if !find.is_empty() && find.iter().all(|f| next.next().is_some_and(|(_, c)| same(c, *f))) {
+            out += with;
+            left = next.as_str();
+        } else {
+            out.push(c);
+            left = &left[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// The new names, for files whose name changes. Extensions stay.
+pub fn new_names(paths: &[PathBuf], naming: &Naming) -> Vec<(PathBuf, String)> {
     let digits = paths.len().to_string().len();
     let name = |(i, p): (usize, &PathBuf)| {
         let part = |x: Option<&OsStr>| x.unwrap_or_default().to_string_lossy().into_owned();
@@ -305,10 +383,13 @@ pub fn new_names(paths: &[PathBuf], pattern: &str) -> Vec<(PathBuf, String)> {
             Some(ext) if !p.is_dir() => (part(p.file_stem()), format!(".{}", ext.to_string_lossy())),
             _ => (part(p.file_name()), String::new()),
         };
-        let numbered = pattern.replace('#', &format!("{:0digits$}", i + 1));
+        if naming.replace {
+            return (p.clone(), replace(&stem, &naming.find, &naming.with) + &ext);
+        }
+        let numbered = naming.pattern.replace('#', &format!("{:0digits$}", i + 1));
         (p.clone(), numbered.replace('*', &stem) + &ext)
     };
-    paths.iter().enumerate().map(name).collect()
+    paths.iter().enumerate().map(name).filter(|(p, new)| p.file_name() != Some(OsStr::new(new))).collect()
 }
 
 /// What someone typed as a path: may have quotes, %VARIABLES% and "..", or start from `here`.
@@ -660,10 +741,20 @@ mod tests {
     fn names_many_files() {
         let names = |n: usize, p: &str| {
             let files: Vec<PathBuf> = (0..n).map(|i| format!(r"C:\f{i}.tar.gz").into()).collect();
-            new_names(&files, p).into_iter().map(|x| x.1).collect::<Vec<_>>()
+            let naming = Naming { pattern: p.into(), replace: false, find: String::new(), with: String::new() };
+            new_names(&files, &naming).into_iter().map(|x| x.1).collect::<Vec<_>>()
         };
         assert_eq!(names(2, "trip #"), ["trip 1.gz", "trip 2.gz"]);
         assert_eq!(names(10, "#-*")[..2], ["01-f0.tar.gz", "02-f1.tar.gz"]);
+        assert!(names(3, "*").is_empty());
+        assert_eq!(replace("IMG_img-Ä", "img", "x"), "x_x-Ä");
+        assert_eq!(replace("aÄäb", "ä", ""), "ab");
+        assert_eq!(replace("aaa", "aa", "b"), "ba");
+        assert_eq!(replace("abc", "", "x"), "abc");
+        // A sign that gets longer in small letters.
+        assert_eq!(replace("İx.y", "X", "z"), "İz.y");
+        let naming = Naming { pattern: String::new(), replace: true, find: "JPG".into(), with: "photo".into() };
+        assert_eq!(new_names(&[r"C:\jpg 1.jpg".into(), r"C:\b.jpg".into()], &naming), [(r"C:\jpg 1.jpg".into(), "photo 1.jpg".to_owned())]);
     }
 
     #[test]

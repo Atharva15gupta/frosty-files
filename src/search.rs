@@ -69,6 +69,20 @@ pub const KINDS: [Kind; 8] = [
     Kind { name: "Code", icon: '\u{E943}', endings: &["rs", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "hpp", "cs", "java", "go", "html", "css", "json", "toml", "yaml", "yml", "sql", "sh"] },
 ];
 
+/// Its place in `KINDS`.
+pub fn kind_of(lower: &str, folder: bool) -> Option<usize> {
+    KINDS.iter().position(|k| k.is(lower, folder))
+}
+
+impl Kind {
+    fn is(&self, lower: &str, folder: bool) -> bool {
+        match self.endings {
+            [] => folder,
+            endings => !folder && lower.rsplit_once('.').is_some_and(|x| endings.contains(&x.1)),
+        }
+    }
+}
+
 /// What a search is narrowed to, besides the name.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub struct Only {
@@ -89,10 +103,7 @@ impl Only {
 
     fn keeps(&self, since: u32, lower: &str, (size, changed): Facts) -> bool {
         let big = self.bigger == 0 || (size != FOLDER && size >= self.bigger);
-        big && changed >= since && self.kind.is_none_or(|k| match k.endings {
-            [] => size == FOLDER,
-            endings => size != FOLDER && lower.rsplit_once('.').is_some_and(|x| endings.contains(&x.1)),
-        })
+        big && changed >= since && self.kind.is_none_or(|k| k.is(lower, size == FOLDER))
     }
 
     /// Checks again what the disk says now.

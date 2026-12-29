@@ -12,14 +12,28 @@ use eframe::egui::{
     emath::easing::cubic_out, pos2, vec2,
 };
 
-use crate::ops::{self, Entry, SortBy};
+use eframe::egui::text::{LayoutJob, TextFormat};
+
+use crate::dig::{self, Dig};
+use crate::keys::{self, Changed};
+use crate::ops::{self, Entry, GroupBy, SortBy};
 use crate::search::{KINDS, Only};
 use crate::thumbs::Made;
-use crate::{Act, App, name_of};
+use crate::{Act, App, HEADING, name_of};
+
+/// The colours for labels. Kept by their place, so new ones go at the end.
+pub const LABELS: [(&str, Color32); 6] = [
+    ("Red", Color32::from_rgb(214, 74, 66)), ("Orange", Color32::from_rgb(232, 142, 48)), ("Yellow", Color32::from_rgb(222, 190, 50)),
+    ("Green", Color32::from_rgb(76, 166, 92)), ("Blue", Color32::from_rgb(66, 126, 224)), ("Purple", Color32::from_rgb(150, 96, 206)),
+];
+/// The least a column of the column view needs.
+const COLUMN: f32 = 190.0;
+const MOST_SQUARES: usize = 150;
 
 const SIDEBAR: f32 = 214.0;
 const TITLE: f32 = 40.0;
 const ROW: f32 = 34.0;
+const LOW_ROW: f32 = 26.0;
 const EDGE: f32 = 6.0;
 
 #[derive(Clone, Copy)]
@@ -338,6 +352,22 @@ fn tile(ui: &Ui, rect: Rect, hover: f32, e: &Entry, path: &std::path::Path, tone
     ui.painter().galley(pos2(rect.center().x, area.bottom() + 7.0), name, tone);
 }
 
+/// One file or folder in the map.
+fn square(p: &Painter, rect: Rect, e: &Entry, hover: f32, on: f32) {
+    let color = if e.is_dir { Color32::from_rgb(110, 152, 214) } else { file_icon(&e.lower).1 };
+    let fill = t().panel.lerp_to_gamma(color, 0.32 + 0.12 * hover + 0.25 * on);
+    p.rect_filled(rect, 5.0f32.min(rect.width().min(rect.height()) / 3.0), fill);
+    if on > 0.0 {
+        p.rect_stroke(rect, 5, Stroke::new(2.0, color.gamma_multiply(on)), egui::StrokeKind::Inside);
+    }
+    if rect.width() > 54.0 && rect.height() > 24.0 {
+        line(p, rect.min + vec2(8.0, 13.0), rect.width() - 14.0, &e.label, FontId::proportional(12.5), t().ink);
+        if rect.height() > 42.0 {
+            line(p, rect.min + vec2(8.0, 29.0), rect.width() - 14.0, &ops::human_size(e.size), FontId::proportional(11.0), t().soft);
+        }
+    }
+}
+
 fn file_icon(lower: &str) -> (char, Color32) {
     let ext = lower.rsplit_once('.').map_or("", |x| x.1);
     match ext {
@@ -351,7 +381,19 @@ fn file_icon(lower: &str) -> (char, Color32) {
     }
 }
 
-fn menu_item(ui: &mut Ui, c: char, label: &str, keys: &str, enabled: bool) -> bool {
+/// The shortcut a command has now.
+fn shortcut(ctx: &Context, command: &str) -> String {
+    ctx.data(|d| d.get_temp::<Changed>(Id::unique("keys"))).map_or(keys::of(&Changed::new(), command).to_owned(), |k| keys::of(&k, command).to_owned())
+}
+
+/// A hint with the shortcut behind it, if there is one.
+fn with_keys(ctx: &Context, label: &str, command: &str) -> String {
+    let keys = shortcut(ctx, command);
+    if keys.is_empty() { label.to_owned() } else { format!("{label} ({keys})") }
+}
+
+fn menu_item(ui: &mut Ui, c: char, label: &str, command: &str, enabled: bool) -> bool {
+    let keys = &shortcut(ui.ctx(), command);
     let (rect, r) = ui.allocate_exact_size(vec2(214.0, 30.0), if enabled { Sense::click() } else { Sense::hover() });
     let h = glide(ui.ctx(), r.id.with("hover"), enabled && (r.hovered() || r.has_focus()), 0.08);
     ui.painter().rect_filled(rect, 8, t().hover.gamma_multiply(h));
@@ -366,9 +408,15 @@ fn menu_item(ui: &mut Ui, c: char, label: &str, keys: &str, enabled: bool) -> bo
     clicked
 }
 
-fn file_menu(ui: &mut Ui, e: &Entry, full: &std::path::Path, count: usize, pinned: bool, acts: &mut Vec<Act>) {
+fn file_menu(ui: &mut Ui, e: &Entry, full: &std::path::Path, count: usize, pinned: bool, split: bool, packed: bool, acts: &mut Vec<Act>) {
     let one = count == 1;
     if menu_item(ui, '\u{E8E5}', "Open", "Enter", true) { acts.push(Act::Open) }
+    if packed {
+        if menu_item(ui, '\u{E8C8}', "Copy", "Ctrl C", true) { acts.push(Act::Copy) }
+        if split && menu_item(ui, '\u{E8C8}', "Copy to other side", "", true) { acts.push(Act::Across(false)) }
+        if menu_item(ui, '\u{E8AC}', "Copy as path", "Ctrl Shift C", true) { acts.push(Act::CopyPath) }
+        return;
+    }
     if !e.is_dir && menu_item(ui, '\u{E7AC}', "Open with…", "", one) { acts.push(Act::OpenWith) }
     let path = std::path::Path::new(&e.name);
     if path.is_absolute() && menu_item(ui, '\u{E8DA}', "Show in folder", "", one) { acts.push(Act::Reveal(path.to_owned())) }
@@ -379,9 +427,28 @@ fn file_menu(ui: &mut Ui, e: &Entry, full: &std::path::Path, count: usize, pinne
     if menu_item(ui, '\u{E8C6}', "Cut", "Ctrl X", true) { acts.push(Act::Cut) }
     if menu_item(ui, '\u{E8C8}', "Copy", "Ctrl C", true) { acts.push(Act::Copy) }
     if menu_item(ui, '\u{E8AC}', "Copy as path", "Ctrl Shift C", true) { acts.push(Act::CopyPath) }
-    if menu_item(ui, '\u{F012}', "Zip", "", true) { acts.push(Act::Zip) }
-    if !e.is_dir && crate::archive::is_archive(&e.lower) && menu_item(ui, '\u{E8B7}', "Unzip here", "", true) { acts.push(Act::Unzip) }
+    if split {
+        ui.separator();
+        if menu_item(ui, '\u{E8C8}', "Copy to other side", "", true) { acts.push(Act::Across(false)) }
+        if menu_item(ui, '\u{E8AB}', "Move to other side", "", true) { acts.push(Act::Across(true)) }
+        ui.separator();
+    }
+    if menu_item(ui, '\u{F012}', "Zip", "zip", true) { acts.push(Act::Zip) }
+    if menu_item(ui, '\u{F012}', "Make a 7z", "7z", true) { acts.push(Act::Zip7) }
+    if !e.is_dir && crate::archive::is_archive(&e.lower) && menu_item(ui, '\u{E8B7}', "Unzip here", "unzip", true) { acts.push(Act::Unzip) }
     if menu_item(ui, '\u{E8AC}', "Rename", "F2", true) { acts.push(Act::Rename) }
+    ui.separator();
+    let row = ui.allocate_exact_size(vec2(214.0, 28.0), Sense::hover()).0;
+    for (i, (name, color)) in LABELS.iter().enumerate() {
+        let at = Rect::from_center_size(row.left_center() + vec2(20.0 + i as f32 * 34.0, 0.0), Vec2::splat(24.0));
+        let r = named(ui.interact(at, ui.scope_id().with(name), Sense::click()), &format!("{name} label")).on_hover_text(*name);
+        ui.painter().circle_filled(at.center(), 6.5 + 2.0 * glide(ui.ctx(), r.id.with("hover"), r.hovered() || r.has_focus(), 0.1), *color);
+        if r.clicked() {
+            acts.push(Act::Label(i as u8 + 1));
+            ui.close();
+        }
+    }
+    if menu_item(ui, '\u{E70B}', "Note…", "note", true) { acts.push(Act::Note) }
     ui.separator();
     if menu_item(ui, '\u{E74D}', "Move to Recycle Bin", "Del", true) { acts.push(Act::Delete) }
     if menu_item(ui, '\u{E946}', "Properties", "Alt Enter", true) { acts.push(Act::Properties) }
@@ -396,17 +463,51 @@ impl App {
             zones.areas.clear();
             zones.scale = ui.ctx().pixels_per_point();
         }
+        ui.data_mut(|d| d.insert_temp(Id::unique("keys"), self.set.keys.clone()));
         let dark = glide(ui.ctx(), Id::unique("dark"), self.set.dark, 0.25);
         if DARKNESS.load(Ordering::Relaxed) != (dark * 255.0) as u8 {
             set_dark(ui.ctx(), dark);
         }
         ui.painter().rect_filled(full, 0, t().base);
+        let panel = Rect::from_min_max(full.min + vec2(SIDEBAR, TITLE), full.max - vec2(EDGE, EDGE));
+        // Two don't fit in a small window.
+        let other = self.other().filter(|_| panel.width() > 640.0);
+        let sides = match other {
+            None => vec![(0, self.active, panel)],
+            Some(other) => {
+                let half = vec2((panel.width() - 8.0) / 2.0, panel.height());
+                let right = self.split.is_some_and(|s| s[1] == self.tabs[self.active].id);
+                let rects = [Rect::from_min_size(panel.min, half), Rect::from_min_size(panel.max - half, half)];
+                if right { vec![(0, other, rects[0]), (1, self.active, rects[1])] } else { vec![(0, self.active, rects[0]), (1, other, rects[1])] }
+            }
+        };
+        // Before anything is drawn, so a click acts on the side it is in. Menus can lie over the other side.
+        if let Some(at) = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten())
+            && ui.ctx().layer_id_at(at).is_none_or(|l| l.order <= egui::Order::Middle)
+            && let Some(side) = sides.iter().find(|s| s.2.contains(at))
+        {
+            self.active = side.1;
+        }
+        let front = self.active;
+        let mut next = front;
         self.title_bar(ui, full, acts);
         self.sidebar(ui, Rect::from_min_max(full.min + vec2(0.0, TITLE), pos2(full.left() + SIDEBAR, full.bottom())), acts);
-        let panel = Rect::from_min_max(full.min + vec2(SIDEBAR, TITLE), full.max - vec2(EDGE, EDGE));
-        ui.painter().rect_filled(panel, 10, t().panel);
-        ui.scope_builder(UiBuilder::new().max_rect(panel.shrink2(vec2(16.0, 0.0))), |ui| self.content(ui, acts));
-        if self.renaming.is_some() || self.renaming_many.is_some() {
+        for (side, tab, rect) in sides {
+            ui.painter().rect_filled(rect, 10, t().panel);
+            (self.side, self.active, self.focused) = (side, tab, tab == front);
+            if other.is_some() {
+                let on = glide(ui.ctx(), self.own("in use"), self.focused, 0.14);
+                ui.painter().rect_stroke(rect, 10, Stroke::new(1.5, Color32::from_rgb(110, 152, 214).gamma_multiply(on)), egui::StrokeKind::Inside);
+            }
+            let before = acts.len();
+            ui.scope_builder(UiBuilder::new().id_salt(("side", side)).max_rect(rect.shrink2(vec2(16.0, 0.0))), |ui| self.content(ui, acts));
+            // The Tab key also leads to the other side.
+            if acts.len() > before {
+                next = tab;
+            }
+        }
+        (self.active, self.focused) = (next, true);
+        if self.shortcuts.is_some() || self.noting.is_some() || self.renaming.is_some() || self.renaming_many.is_some() {
             self.zones.borrow_mut().areas.clear();
         }
         if let Some(over) = self.zones.borrow().over {
@@ -414,10 +515,17 @@ impl App {
             let a = enter(ui.ctx(), since(ui.ctx(), Id::unique("drop"), format!("{over:?}")), 0.12);
             p.rect(over.expand(4.0 * (1.0 - a)), 9, Color32::from_rgba_unmultiplied(60, 120, 230, 22).gamma_multiply(a), Stroke::new(1.5, Color32::from_rgb(60, 120, 230).gamma_multiply(a)), egui::StrokeKind::Inside);
         }
+        self.shortcuts_dialog(ui.ctx());
+        self.note_dialog(ui.ctx());
         self.rename_dialog(ui.ctx());
         self.rename_many_dialog(ui.ctx(), acts);
         self.toast(ui, panel);
         resize_edges(ui, full);
+    }
+
+    /// An id for this on the side being drawn.
+    fn own(&self, what: &str) -> Id {
+        Id::unique((what, self.side))
     }
 
     fn title_bar(&mut self, ui: &mut Ui, full: Rect, acts: &mut Vec<Act>) {
@@ -436,12 +544,21 @@ impl App {
         let gear = icon_button(ui, gear, '\u{E713}', "Settings", true);
         drop_down(&gear).show(|ui| {
             let mark = |on: bool| if on { '\u{E73E}' } else { ' ' };
-            if menu_item(ui, mark(!self.set.grid), "List", "Ctrl 1", true) { acts.push(Act::Grid(false)) }
-            if menu_item(ui, mark(self.set.grid), "Grid with pictures", "Ctrl 2", true) { acts.push(Act::Grid(true)) }
+            let (grid, columns) = (self.tabs[self.active].view.grid, self.set.columns);
+            if menu_item(ui, mark(!grid && !columns), "List", "Ctrl 1", true) { acts.push(Act::Grid(false)) }
+            if menu_item(ui, mark(grid && !columns), "Grid with pictures", "Ctrl 2", true) { acts.push(Act::Grid(true)) }
+            if menu_item(ui, mark(columns), "Columns", "Ctrl 3", true) { acts.push(Act::Columns) }
             ui.separator();
+            if menu_item(ui, mark(self.split.is_some()), "Two folders", "Ctrl \\", true) { acts.push(Act::Split) }
+            if self.split.is_some() && menu_item(ui, ' ', "Select differences", "", true) { acts.push(Act::Compare) }
+            if menu_item(ui, mark(self.set.compact), "Small rows", "small rows", true) { acts.push(Act::Compact) }
             if menu_item(ui, mark(self.set.preview), "Preview pane", "Space", true) { acts.push(Act::Preview) }
+            if menu_item(ui, mark(self.set.bars), "Size bars", "", true) { acts.push(Act::Bars) }
             if menu_item(ui, mark(self.set.hidden), "Hidden files", "Ctrl H", true) { acts.push(Act::Hidden) }
             if menu_item(ui, mark(self.set.dark), "Dark mode", "Ctrl D", true) { acts.push(Act::Dark) }
+            ui.separator();
+            if menu_item(ui, '\u{E765}', "Shortcuts…", "", true) { acts.push(Act::Shortcuts) }
+            if menu_item(ui, mark(self.default), "Open folders from Windows here", "", true) { acts.push(Act::Default) }
         });
 
         let mut x = bar.right();
@@ -480,10 +597,12 @@ impl App {
                 break;
             }
             let title = tab.title();
-            self.zones.borrow_mut().areas.push((rect, Some(tab.path.clone())));
+            self.zones.borrow_mut().areas.push((rect, (!tab.inside()).then(|| tab.path.clone())));
             let r = named(ui.interact(rect, ui.scope_id().with(("tab", tab.id)), Sense::click()), &title);
             let on = i == self.active;
-            let h = glide(ui.ctx(), id.with("hover"), r.hovered() && !on, 0.12);
+            // The one on the other side shows too, so it is marked.
+            let beside = self.split.is_some_and(|s| s.contains(&tab.id));
+            let h = glide(ui.ctx(), id.with("hover"), (r.hovered() || beside) && !on, 0.12);
             ui.painter().rect_filled(rect.shrink2(vec2(3.0, 4.0)), 9, glass(90).gamma_multiply(h));
             // Lines between the tabs at the back only.
             let apart = (i as f32 - front_at).abs().min((i as f32 - front_at - 1.0).abs()).min(1.0);
@@ -508,6 +627,7 @@ impl App {
             };
             r.context_menu(|ui| {
                 if menu_item(ui, '\u{E8C8}', "Same folder in new tab", "", true) { acts.push(Act::NewTab(tab.path.clone())) }
+                if menu_item(ui, '\u{E8A9}', "Show next to this one", "", i != self.active) { acts.push(Act::Beside(i)) }
                 ui.separator();
                 if menu_item(ui, '\u{E711}', "Close tab", "", true) { acts.push(Act::CloseTab(i)) }
                 if menu_item(ui, ' ', "Close other tabs", "", self.tabs.len() > 1) {
@@ -522,7 +642,7 @@ impl App {
         }
         let count = follow(ui.ctx(), Id::unique("tab count"), self.tabs.len() as f32, 0.26);
         let plus = pos2((left + count * width + 20.0).min(x - 20.0), bar.center().y + 3.0);
-        if icon_button(ui, Rect::from_center_size(plus, Vec2::splat(26.0)), '\u{E710}', "New tab (Ctrl T)", true).clicked() {
+        if icon_button(ui, Rect::from_center_size(plus, Vec2::splat(26.0)), '\u{E710}', &with_keys(ui.ctx(), "New tab", "Ctrl T"), true).clicked() {
             acts.push(Act::NewTab(self.tabs[self.active].path.clone()));
         }
     }
@@ -552,21 +672,25 @@ impl App {
         turned_icon(ui.painter(), new.right_center() - vec2(16.0, 0.0), '\u{E70D}', 9.0, t().soft, open * TAU / 2.0);
         menu.show(|ui| {
             if menu_item(ui, '\u{E8F4}', "Folder", "Ctrl Shift N", true) { acts.push(Act::NewFolder) }
-            if menu_item(ui, '\u{E8A5}', "Text file", "", true) { acts.push(Act::NewFile) }
+            if menu_item(ui, '\u{E8A5}', "Text file", "new file", true) { acts.push(Act::NewFile) }
             if menu_item(ui, '\u{E737}', "Tab", "Ctrl T", true) { acts.push(Act::NewTab(self.tabs[self.active].path.clone())) }
             ui.separator();
-            if menu_item(ui, '\u{E756}', "Terminal here", "", true) { acts.push(Act::Terminal) }
+            if menu_item(ui, '\u{E756}', "Terminal here", "terminal", true) { acts.push(Act::Terminal) }
         });
         y += 8.0;
 
         let here = &self.tabs[self.active].path;
+        let drive_label = |d: &PathBuf| format!("Drive {}", name_of(d).trim_end_matches(':'));
+        let wide = |d| ui.painter().layout_no_wrap(drive_label(d), text_font(), t().ink).size().x;
+        let widest = self.drives.iter().map(wide).fold(0.0, f32::max);
         // `top` is the place, pin or drive this is under; the same folder can be under several.
         let item = |ui: &mut Ui, acts: &mut Vec<Act>, rect: Rect, c: char, label: &str, path: &PathBuf, pinned: bool, space: Option<(u64, u64)>, top: Option<&PathBuf>| {
             if !rect.intersects(area) {
-                return;
+                return None;
             }
             let id = ui.scope_id().with(("place", path, pinned, top));
-            let r = named(ui.interact(rect, id, Sense::click()), label);
+            let sense = if pinned && top.is_none() { Sense::click() | Sense::DRAG } else { Sense::click() };
+            let r = named(ui.interact(rect, id, sense), label);
             self.zones.borrow_mut().areas.push((rect.intersect(area), Some(path.clone())));
             let on = glide(ui.ctx(), r.id.with("on"), here == path, 0.18);
             let h = glide(ui.ctx(), r.id.with("hover"), r.hovered(), 0.12);
@@ -596,8 +720,10 @@ impl App {
                 ui.painter().galley(pill.center() - text.size() / 2.0, text, t().soft);
                 room -= pill.width() + 8.0;
             }
-            let w = line(ui.painter(), middle + vec2(38.0, 0.0), room, label, text_font(), t().ink);
+            line(ui.painter(), middle + vec2(38.0, 0.0), room, label, text_font(), t().ink);
             if let Some((free, total)) = space {
+                // Letters differ in width; this keeps the texts after them in one column.
+                let w = widest;
                 line(ui.painter(), middle + vec2(46.0 + w, 0.5), rect.width() - w - 52.0, &format!("{} free", ops::human_size(free)), FontId::proportional(11.0), t().soft);
                 let bar = Rect::from_min_size(middle + vec2(38.0, 12.0), vec2(rect.width() - 50.0, 3.0));
                 let used = 1.0 - free as f32 / total.max(1) as f32;
@@ -619,6 +745,7 @@ impl App {
                 if menu_item(ui, '\u{E9D9}', "What takes up space", "", true) { acts.extend([Act::Go(path.clone()), Act::Space(true)]) }
                 if pinned && menu_item(ui, '\u{E77A}', "Unpin", "", true) { acts.push(Act::Pin(path.clone())) }
             });
+            Some(r)
         };
         // The open folders under one item, with lines that show what is in what.
         let under = |ui: &mut Ui, acts: &mut Vec<Act>, y: &mut f32, top: &PathBuf, pinned: bool| {
@@ -667,15 +794,46 @@ impl App {
         if !self.set.pins.is_empty() {
             head(ui, &mut y, "Pinned");
         }
-        for path in &self.set.pins {
-            item(ui, acts, row(&mut y, 30.0), '\u{E718}', &name_of(path), path, true, None, None);
+        let (mut places, mut moved) = (vec![], None);
+        for (i, path) in self.set.pins.iter().enumerate() {
+            let rect = row(&mut y, 30.0);
+            places.push(rect);
+            let r = item(ui, acts, rect, '\u{E718}', &name_of(path), path, true, None, None);
+            if r.is_some_and(|r| r.dragged()) {
+                moved = Some(i);
+            }
             under(ui, acts, &mut y, path, true);
+        }
+        if let Some(from) = moved
+            && let Some(at) = ui.input(|i| i.pointer.interact_pos())
+            && let Some(to) = places.iter().position(|p| p.y_range().contains(at.y)).filter(|to| *to != from)
+        {
+            acts.push(Act::MovePin(from, to));
         }
         head(ui, &mut y, "Drives");
         for d in &self.drives {
             let space = self.space.get(d).copied();
-            item(ui, acts, row(&mut y, if space.is_some() { 38.0 } else { 30.0 }), '\u{EDA2}', &format!("Drive {}", name_of(d)), d, false, space, None);
+            item(ui, acts, row(&mut y, if space.is_some() { 38.0 } else { 30.0 }), '\u{EDA2}', &drive_label(d), d, false, space, None);
             under(ui, acts, &mut y, d, false);
+        }
+        let mut used = [0; LABELS.len()];
+        for (color, _) in self.set.labels.values().filter(|l| l.0 > 0) {
+            if let Some(n) = used.get_mut(*color as usize - 1) { *n += 1 }
+        }
+        if used.iter().any(|n| *n > 0) {
+            head(ui, &mut y, "Labels");
+        }
+        for (i, (name, color)) in LABELS.iter().enumerate().filter(|l| used[l.0] > 0) {
+            let rect = row(&mut y, 28.0);
+            let r = named(ui.interact(rect, ui.scope_id().with(("label", i)), Sense::click()), name);
+            let on = self.tabs[self.active].digs() == Some(Dig::Label(i as u8 + 1));
+            ui.painter().rect_filled(rect, 9, glass(if on { 215 } else { 80 }).gamma_multiply(if on { 1.0 } else { glide(ui.ctx(), r.id.with("hover"), r.hovered(), 0.12) }));
+            ui.painter().circle_filled(rect.left_center() + vec2(18.0, 0.0), 5.5, *color);
+            line(ui.painter(), rect.left_center() + vec2(38.0, 0.0), 100.0, name, text_font(), t().ink);
+            ui.painter().text(rect.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, used[i], FontId::proportional(11.0), t().soft);
+            if r.clicked() {
+                acts.push(Act::Dig(Dig::Label(i as u8 + 1)));
+            }
         }
         self.side_height = y - top + 12.0;
     }
@@ -716,9 +874,29 @@ impl App {
             }
             r
         };
+        if tab.inside() && !tab.space {
+            if chip(ui, "Unpack all of it", "Unpack all", false, false).clicked() { acts.push(Act::UnzipAll) }
+            line(ui.painter(), pos2(x + 8.0, area.center().y), area.right() - x - 8.0, "Inside an archive. Open, copy or drag files out of it.", FontId::proportional(12.0), t().soft);
+            return;
+        }
+        if let Some(dig) = tab.digs() {
+            let what = match dig {
+                Dig::Label(color) => format!("Everything with a {} label", LABELS.get(color as usize - 1).map_or(String::new(), |l| l.0.to_lowercase())),
+                Dig::Text => format!("Files in {} and below with this text in them", tab.title()),
+                Dig::Same => {
+                    if chip(ui, "Select extra copies", "Select all but one of each", false, false).clicked() { acts.push(Act::Extras) }
+                    let extra = tab.sections.iter().map(|s| tab.entries[tab.visible[s.first]].size * (s.count as u64 - 1)).sum();
+                    format!("The extra copies take up {}", ops::human_size(extra))
+                }
+            };
+            if chip(ui, "Close search", "Close", false, false).clicked() { acts.push(Act::Search(false)) }
+            line(ui.painter(), pos2(x + 8.0, area.center().y), area.right() - x - 8.0, &what, FontId::proportional(12.0), t().soft);
+            return;
+        }
         if !tab.search {
             let drive = name_of(tab.root());
             if chip(ui, "Biggest files", &format!("Biggest files on {drive}"), false, false).clicked() { acts.push(Act::Biggest) }
+            if chip(ui, "Map", if self.set.map { "Show a list" } else { "Show a map" }, false, false).clicked() { acts.push(Act::Map) }
             if chip(ui, "Close space finder", "Close", false, false).clicked() { acts.push(Act::Space(false)) }
             let total = ops::human_size(tab.entries.iter().map(|e| e.size).sum());
             line(ui.painter(), pos2(x + 8.0, area.center().y), area.right() - x - 8.0, &format!("{total} in here, biggest first. Open a folder to look inside."), FontId::proportional(12.0), t().soft);
@@ -748,9 +926,14 @@ impl App {
 
     fn content(&mut self, ui: &mut Ui, acts: &mut Vec<Act>) {
         let mut area = ui.max_rect();
-        self.toolbar(ui, Rect::from_min_size(area.min + vec2(0.0, 10.0), vec2(area.width(), 36.0)), acts);
+        // Too narrow for all in one line: the search box gets its own.
+        let narrow = area.width() < 520.0 && self.split.is_some();
+        self.toolbar(ui, Rect::from_min_size(area.min + vec2(0.0, 10.0), vec2(area.width(), 36.0)), narrow, acts);
+        if narrow {
+            area.min.y += 42.0;
+        }
 
-        let open = glide(ui.ctx(), Id::unique("preview"), self.set.preview && area.width() > 560.0, 0.2);
+        let open = glide(ui.ctx(), self.own("preview"), self.set.preview && area.width() > 560.0, 0.2);
         if open > 0.0 {
             let pane = Rect::from_min_max(pos2(area.right() - 250.0, area.top() + 56.0), area.max - vec2(0.0, 12.0));
             let pane = pane.translate(vec2(266.0 * (1.0 - open), 0.0));
@@ -761,29 +944,41 @@ impl App {
             area.max.x = (pane.left() - 14.0).min(area.max.x);
         }
         let tab = &self.tabs[self.active];
-        let strip = glide(ui.ctx(), Id::unique("strip"), tab.search || tab.space, 0.16);
-        if tab.search || tab.space {
+        let strip = glide(ui.ctx(), self.own("strip"), tab.search || tab.space || tab.inside(), 0.16);
+        if tab.search || tab.space || tab.inside() {
             let old = ui.opacity();
             ui.set_opacity(old * strip);
             self.strip(ui, Rect::from_min_size(area.min + vec2(0.0, 52.0), vec2(area.width(), 32.0)), acts);
             ui.set_opacity(old);
         }
         let head = Rect::from_min_size(area.min + vec2(0.0, 56.0 + 32.0 * strip), vec2(area.width(), 28.0));
+        // How many columns fit; with fewer than two it is a list as always.
+        let columns = if self.set.columns && !tab.search && !tab.space { (area.width() / COLUMN) as usize } else { 0 };
+        if columns >= 2 {
+            let list = Rect::from_min_max(head.min, area.max - vec2(0.0, 32.0));
+            self.columns(ui, list, columns, acts);
+            self.below(ui, area, acts);
+            return;
+        }
         // Columns, measured from the right edge.
-        let (date_x, size_x) = (area.right() - 260.0, area.right() - 90.0);
+        let size_x = area.right() - 90.0;
+        let date_x = if narrow { size_x } else { size_x - 170.0 };
         for (label, by, left, right) in [
             ("Name", SortBy::Name, head.left(), date_x - 10.0),
             ("Modified", SortBy::Modified, date_x, size_x - 10.0),
             ("Size", SortBy::Size, size_x, head.right()),
         ] {
+            if right < left {
+                continue;
+            }
             let rect = Rect::from_min_max(pos2(left, head.top()), pos2(right, head.bottom()));
             let r = named(ui.interact(rect, ui.scope_id().with(("sort", label)), Sense::click()), &format!("Sort by {label}"));
             // Results start best match first, not in the folder order.
-            let on = self.set.sort == by && strip == 0.0;
+            let on = tab.view.sort == by && !tab.search && !tab.space;
             let color = if on || r.hovered() { t().ink } else { t().soft };
             let w = line(ui.painter(), rect.left_center() + vec2(10.0, 0.0), rect.width(), label, FontId::proportional(12.0), color);
             if on {
-                let c = if self.set.descending { '\u{E70D}' } else { '\u{E70E}' };
+                let c = if tab.view.descending { '\u{E70D}' } else { '\u{E70E}' };
                 icon(ui.painter(), rect.left_center() + vec2(w + 20.0, 0.0), c, 8.0, t().soft);
             }
             if r.clicked() {
@@ -793,8 +988,83 @@ impl App {
         ui.painter().hline(area.x_range(), head.bottom(), Stroke::new(1.0, shade(14)));
 
         let list = Rect::from_min_max(pos2(area.left(), head.bottom() + 4.0), area.max - vec2(0.0, 32.0));
-        self.rows(ui, list, date_x, size_x, acts);
+        self.rows(ui, list, Some((date_x, size_x)), acts);
+        self.below(ui, area, acts);
+    }
 
+    /// The folders above, the one shown, and what is in the selected folder.
+    fn columns(&mut self, ui: &mut Ui, area: Rect, count: usize, acts: &mut Vec<Act>) {
+        let tab = &self.tabs[self.active];
+        let mut above: Vec<PathBuf> = tab.path.ancestors().skip(1).take(count - 2).map(Into::into).collect();
+        above.reverse();
+        let shown = tab.path.clone();
+        let picked = tab.row(tab.cursor).filter(|e| e.is_dir && tab.selected.len() == 1 && tab.selected.contains(&e.name)).map(|e| shown.join(&e.name));
+        let wide = area.width() / (above.len() + 2) as f32;
+        let column = |i: usize| Rect::from_min_size(area.min + vec2(i as f32 * wide, 0.0), vec2(wide, area.height()));
+        for i in 1..above.len() + 2 {
+            ui.painter().vline(column(i).left(), area.y_range(), Stroke::new(1.0, shade(14)));
+        }
+        let main = above.len();
+        self.rows(ui, column(main).shrink2(vec2(5.0, 0.0)), None, acts);
+        let sides = above.into_iter().enumerate().chain(picked.map(|p| (main + 1, p)));
+        for (i, folder) in sides {
+            self.beside(ui.ctx(), &folder);
+            let Some((_, entries)) = self.beside.get(&folder) else { continue };
+            let area = column(i).shrink2(vec2(5.0, 0.0));
+            // The way to the folder shown.
+            let way = entries.iter().position(|e| shown.starts_with(folder.join(&e.name)));
+            let height = if self.set.compact { LOW_ROW } else { ROW };
+            ui.scope_builder(UiBuilder::new().max_rect(area).id_salt(("column", i)), |ui| {
+                ui.set_clip_rect(area.intersect(ui.clip_rect()));
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut scroll = egui::ScrollArea::vertical().id_salt(&folder).auto_shrink(false);
+                // Once for each folder that comes up here.
+                let key = ui.scope_id().with("came");
+                let now = (folder.clone(), way);
+                if way.is_some() && ui.data(|d| d.get_temp::<(PathBuf, Option<usize>)>(key)).as_ref() != Some(&now) {
+                    scroll = scroll.vertical_scroll_offset((way.unwrap_or(0) as f32 * height - area.height() / 2.0).max(0.0));
+                    ui.data_mut(|d| d.insert_temp(key, now));
+                }
+                scroll.show_rows(ui, height, entries.len(), |ui, range| {
+                    for row in range {
+                        let e = &entries[row];
+                        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+                        let r = named(r, &e.label);
+                        let pill = rect.shrink2(vec2(0.0, 1.0));
+                        let h = glide(ui.ctx(), r.id.with("hover"), r.hovered(), 0.1);
+                        ui.painter().rect_filled(pill, 8, if way == Some(row) { t().picked } else { t().hover.gamma_multiply(h) });
+                        let at = rect.left_center();
+                        if e.is_dir {
+                            folder_icon(ui.painter(), at + vec2(20.0, 0.0), 1.0);
+                            icon(ui.painter(), rect.right_center() - vec2(12.0, 0.0), '\u{E76C}', 8.0, t().soft);
+                        } else {
+                            let (c, color) = file_icon(&e.lower);
+                            icon(ui.painter(), at + vec2(20.0, 0.0), c, 15.0, color);
+                        }
+                        let path = folder.join(&e.name);
+                        if let Some((_, color)) = self.set.labels.get(&path).and_then(|l| LABELS.get((l.0 as usize).wrapping_sub(1))) {
+                            ui.painter().circle(at + vec2(28.0, 7.0), 4.5, *color, Stroke::new(1.5, t().panel));
+                        }
+                        line(ui.painter(), at + vec2(40.0, 0.0), rect.width() - 62.0, &e.label, text_font(), if e.hidden { t().soft } else { t().ink });
+                        if e.is_dir && crate::archive::split(&path).is_none() {
+                            self.zones.borrow_mut().areas.push((rect.intersect(area), Some(path.clone())));
+                        }
+                        if r.double_clicked() {
+                            // The first click made it the selected one, and maybe moved the columns.
+                            acts.push(Act::Open);
+                        } else if r.clicked() {
+                            acts.push(Act::Reveal(path));
+                        } else if r.middle_clicked() && e.is_dir {
+                            acts.push(Act::NewTab(path));
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    /// The line and the bar at the bottom.
+    fn below(&mut self, ui: &mut Ui, area: Rect, acts: &mut Vec<Act>) {
         let tab = &self.tabs[self.active];
         let mut status = match tab.search {
             true if tab.total > tab.visible.len() => format!("Best {} of {} found", tab.visible.len(), tab.total),
@@ -804,11 +1074,13 @@ impl App {
         if !tab.selected.is_empty() {
             status += &format!("  ·  {} selected", tab.selected.len());
         }
-        status += &if tab.loading && tab.entries.is_empty() { "  ·  loading…".into() } else { format!("  ·  read in {:.1} ms", tab.took.as_secs_f64() * 1000.0) };
-        if tab.space && !tab.search && self.indexing.contains(tab.root()) {
+        status += &if tab.digs().is_some() && tab.loading { String::new() } else if tab.loading && tab.entries.is_empty() { "  ·  loading…".into() } else { format!("  ·  read in {:.1} ms", tab.took.as_secs_f64() * 1000.0) };
+        if (tab.space || self.set.bars) && !tab.search && self.indexing.contains(tab.root()) {
             status += &format!("  ·  reading {}…", name_of(tab.root()));
         }
-        if tab.search {
+        if tab.digs().is_some() {
+            status += if tab.loading { "  ·  looking…" } else if tab.total >= dig::MOST { "  ·  stopped there, as that is a lot" } else { "" };
+        } else if tab.search {
             let names = |roots: Vec<&PathBuf>| roots.iter().map(|r| name_of(r)).collect::<Vec<_>>().join(" ");
             let ready: Vec<_> = tab.roots.iter().filter_map(|r| self.indexes.get(r)?.as_ref()).collect();
             status += &format!("  ·  {} files and folders on {}", ready.iter().map(|i| i.len()).sum::<usize>(), names(tab.roots.iter().collect()));
@@ -822,17 +1094,17 @@ impl App {
             }
         }
         if self.zipping > 0 {
-            status += "  ·  zipping…";
+            status += "  ·  working on an archive…";
         }
         line(ui.painter(), pos2(area.left() + 10.0, area.bottom() - 16.0), area.width(), &status, FontId::proportional(12.0), t().soft);
         let on = !tab.selected.is_empty();
-        let up = glide(ui.ctx(), Id::unique("action bar"), on, 0.16);
+        let up = glide(ui.ctx(), self.own("action bar"), on, 0.16);
         if up > 0.0 {
             self.action_bar(ui, area, up, on, acts);
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, bar: Rect, acts: &mut Vec<Act>) {
+    fn toolbar(&mut self, ui: &mut Ui, bar: Rect, narrow: bool, acts: &mut Vec<Act>) {
         let tab = &self.tabs[self.active];
         let mut x = bar.left();
         for (c, label, enabled, act) in [
@@ -842,7 +1114,7 @@ impl App {
             ('\u{E72C}', "Refresh", true, Act::Refresh),
         ] {
             let rect = Rect::from_center_size(pos2(x + 15.0, bar.center().y), Vec2::splat(28.0));
-            let turn = if label == "Refresh" { enter(ui.ctx(), since(ui.ctx(), Id::unique("refresh"), self.refreshes), 0.5) * TAU } else { 0.0 };
+            let turn = if label == "Refresh" { enter(ui.ctx(), since(ui.ctx(), self.own("refresh"), self.refreshes), 0.5) * TAU } else { 0.0 };
             if turned_button(ui, rect, c, label, enabled, turn).clicked() {
                 acts.push(act);
             }
@@ -852,35 +1124,46 @@ impl App {
         x += 32.0;
         let rect = Rect::from_center_size(pos2(x + 15.0, bar.center().y), Vec2::splat(28.0));
         let space = tab.space && !tab.search;
-        ui.painter().rect_filled(rect, 7, t().picked.gamma_multiply(glide(ui.ctx(), Id::unique("space on"), space, 0.16)));
+        ui.painter().rect_filled(rect, 7, t().picked.gamma_multiply(glide(ui.ctx(), self.own("space on"), space, 0.16)));
         if icon_button(ui, rect, '\u{EB05}', "What takes up space", !tab.search).clicked() {
             acts.push(Act::Space(!space));
         }
         x += 32.0;
         drop_down(&sort).show(|ui| {
             for (label, by) in [("Name", SortBy::Name), ("Modified", SortBy::Modified), ("Size", SortBy::Size)] {
-                let mark = match self.set.sort == by {
-                    true if self.set.descending => '\u{E74B}',
+                let mark = match tab.view.sort == by {
+                    true if tab.view.descending => '\u{E74B}',
                     true => '\u{E74A}',
                     false => ' ',
                 };
                 if menu_item(ui, mark, label, "", true) { acts.push(Act::Sort(by)) }
             }
             ui.separator();
-            if menu_item(ui, '\u{E8CB}', "Reverse order", "", true) { acts.push(Act::Sort(self.set.sort)) }
+            if menu_item(ui, '\u{E8CB}', "Reverse order", "", true) { acts.push(Act::Sort(tab.view.sort)) }
+            ui.separator();
+            for (label, by) in [("No groups", GroupBy::Nothing), ("Group by kind", GroupBy::Kind), ("Group by date", GroupBy::Date), ("Group by size", GroupBy::Size)] {
+                if menu_item(ui, if tab.view.group == by { '\u{E73E}' } else { ' ' }, label, "", true) { acts.push(Act::Group(by)) }
+            }
+            ui.separator();
+            if menu_item(ui, '\u{E8B7}', "Same for all folders", "", true) { acts.push(Act::Everywhere) }
         });
 
-        let filter = Rect::from_min_max(pos2(bar.right() - (bar.width() * 0.4).min(250.0), bar.top() + 2.0), bar.max - vec2(0.0, 2.0));
-        let crumbs = Rect::from_min_max(pos2(x + 8.0, bar.top()), pos2(filter.left() - 12.0, bar.bottom()));
+        let (filter, end) = if narrow {
+            (Rect::from_min_size(bar.left_bottom() + vec2(0.0, 8.0), vec2(bar.width(), 32.0)), bar.right())
+        } else {
+            let left = bar.right() - (bar.width() * 0.4).min(250.0);
+            (Rect::from_min_max(pos2(left, bar.top() + 2.0), bar.max - vec2(0.0, 2.0)), left - 12.0)
+        };
+        let crumbs = Rect::from_min_max(pos2(x + 8.0, bar.top()), pos2(end, bar.bottom()));
         ui.painter().add(SHADOW.as_shape(crumbs, 18));
         ui.painter().rect_filled(crumbs, 18, t().card);
 
         // Registered before the folder names, so those win a click.
-        let empty = named(ui.interact(crumbs, ui.scope_id().with("type path"), Sense::click()), "Type a path (Ctrl L)");
+        let empty = named(ui.interact(crumbs, ui.scope_id().with("type path"), Sense::click()), &with_keys(ui.ctx(), "Type a path", "Ctrl L"));
         if empty.clicked() {
             acts.push(Act::TypePath);
         }
-        if let Some(mut text) = self.typing_path.take() {
+        if self.focused && let Some(mut text) = self.typing_path.take() {
             let id = ui.scope_id().with("path text");
             let first = ui.memory(|m| !m.had_focus_last_frame(id) && !m.has_focus(id)) && !ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
             let edit = ui.put(crumbs.shrink2(vec2(16.0, 8.0)), egui::TextEdit::singleline(&mut text).id(id).frame(egui::Frame::NONE).font(text_font()));
@@ -911,7 +1194,7 @@ impl App {
         for (i, part) in parts.iter().enumerate().rev() {
             let rect = Rect::from_min_size(pos2(x, crumbs.top() + 5.0), vec2(widths[i] - 10.0, 26.0));
             let label = name_of(part);
-            self.zones.borrow_mut().areas.push((rect, Some(part.to_path_buf())));
+            self.zones.borrow_mut().areas.push((rect, tab.packed.is_none().then(|| part.to_path_buf())));
             let r = named(ui.interact(rect, ui.scope_id().with(("crumb", i)), Sense::click()), &label);
             let h = glide(ui.ctx(), r.id.with("hover"), r.hovered(), 0.12);
             ui.painter().rect_filled(rect, 8, t().hover.gamma_multiply(h));
@@ -958,13 +1241,14 @@ impl App {
         icon(ui.painter(), filter.left_center() + vec2(16.0, 0.0), '\u{E721}', 12.0, t().soft);
         let tab = &mut self.tabs[self.active];
         let (all, drive_name) = (self.set.all_drives, name_of(tab.root()));
+        let dig = tab.digs();
         let edit = ui.put(
             Rect::from_min_max(filter.min + vec2(30.0, 6.0), filter.max - vec2(96.0, 6.0)),
             egui::TextEdit::singleline(&mut tab.filter).frame(egui::Frame::NONE).font(text_font())
-                .hint_text(if !tab.search { "Filter folder".into() } else if all { "Search all drives".into() } else { format!("Search {drive_name}") }),
+                .hint_text(if dig == Some(Dig::Text) { "Text in the files".into() } else if dig.is_some() { "Filter by name".into() } else if !tab.search { "Filter folder".into() } else if all { "Search all drives".into() } else { format!("Search {drive_name}") }),
         );
         let drive = Rect::from_min_max(pos2(filter.right() - 92.0, filter.top() + 4.0), filter.max - vec2(4.0, 4.0));
-        let tip = "Where to search (Ctrl Shift F)";
+        let tip = &with_keys(ui.ctx(), "Where to search", "Ctrl Shift F");
         let r = named(ui.interact(drive, ui.scope_id().with("where"), Sense::click()), "Where to search").on_hover_text(tip);
         let menu = drop_down(&r);
         let open = glide(ui.ctx(), r.id.with("open"), menu.is_open(), 0.15);
@@ -973,14 +1257,17 @@ impl App {
         let fill = t().card.lerp_to_gamma(t().picked, h).lerp_to_gamma(t().ink, on);
         let color = t().soft.lerp_to_gamma(t().ink, h).lerp_to_gamma(t().on_ink, on);
         ui.painter().rect_filled(drive, 7, fill);
-        let place = if !tab.search { "Folder" } else if all { "All drives" } else { &drive_name };
+        let place = if let Some(Dig::Label(_)) = tab.digs() { "Label" } else if tab.digs() == Some(Dig::Text) { "In files" } else if tab.digs().is_some() { "Same files" } else if !tab.search { "Folder" } else if all { "All drives" } else { &drive_name };
         ui.painter().text(drive.center() - vec2(8.0, 0.0), Align2::CENTER_CENTER, place, FontId::proportional(11.5), color);
         turned_icon(ui.painter(), drive.right_center() - vec2(11.0, 0.0), '\u{E70D}', 8.0, color, open * TAU / 2.0);
         menu.show(|ui| {
             let mark = |on: bool, c: char| if on { '\u{E73E}' } else { c };
             if menu_item(ui, mark(!tab.search, '\u{E8B7}'), "This folder", "", true) { acts.push(Act::Scope(None)) }
-            if menu_item(ui, mark(tab.search && !all, '\u{EDA2}'), &format!("All of {drive_name}"), "", true) { acts.push(Act::Scope(Some(false))) }
-            if menu_item(ui, mark(tab.search && all, '\u{E774}'), "All drives", "", true) { acts.push(Act::Scope(Some(true))) }
+            if menu_item(ui, mark(tab.search && tab.dig.is_none() && !all, '\u{EDA2}'), &format!("All of {drive_name}"), "", true) { acts.push(Act::Scope(Some(false))) }
+            if menu_item(ui, mark(tab.search && tab.dig.is_none() && all, '\u{E774}'), "All drives", "", true) { acts.push(Act::Scope(Some(true))) }
+            ui.separator();
+            if menu_item(ui, mark(tab.digs() == Some(Dig::Text), '\u{E8A5}'), "Text inside files", "", true) { acts.push(Act::Dig(Dig::Text)) }
+            if menu_item(ui, mark(tab.digs() == Some(Dig::Same), '\u{E8C8}'), "Files that are the same", "", true) { acts.push(Act::Dig(Dig::Same)) }
         });
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             if tab.search {
@@ -991,7 +1278,7 @@ impl App {
         } else if edit.lost_focus() && tab.search && ui.input(|i| i.key_pressed(Key::Escape)) {
             acts.push(Act::Search(false));
         }
-        if std::mem::take(&mut self.focus_filter) {
+        if self.focused && std::mem::take(&mut self.focus_filter) {
             edit.request_focus();
         }
         if edit.changed() {
@@ -1006,10 +1293,15 @@ impl App {
         }
     }
 
-    fn rows(&mut self, ui: &mut Ui, area: Rect, date_x: f32, size_x: f32, acts: &mut Vec<Act>) {
+    /// `ends` is where the date and size go; without them only names are shown.
+    fn rows(&mut self, ui: &mut Ui, area: Rect, ends: Option<(f32, f32)>, acts: &mut Vec<Act>) {
+        let slim = ends.is_none();
+        let (date_x, size_x) = ends.unwrap_or((area.right() - 12.0, area.right() - 12.0));
         let cut = if self.cut.1 == ops::clip_version() { &self.cut.0[..] } else { &[] };
+        let split = self.split.is_some();
+        let list = self.own("list");
         let tab = &mut self.tabs[self.active];
-        if !tab.search && tab.error.is_none() {
+        if !tab.search && !tab.inside() && tab.error.is_none() {
             self.zones.borrow_mut().areas.push((area, Some(tab.path.clone())));
         }
         let background = ui.interact(area, ui.scope_id().with("background"), Sense::CLICK);
@@ -1024,8 +1316,8 @@ impl App {
         background.context_menu(|ui| {
             if menu_item(ui, '\u{E77F}', "Paste", "Ctrl V", ops::clip_has_files()) { acts.push(Act::Paste) }
             if menu_item(ui, '\u{E8F4}', "New folder", "Ctrl Shift N", true) { acts.push(Act::NewFolder) }
-            if menu_item(ui, '\u{E8A5}', "New file", "", true) { acts.push(Act::NewFile) }
-            if menu_item(ui, '\u{E756}', "Open terminal here", "", true) { acts.push(Act::Terminal) }
+            if menu_item(ui, '\u{E8A5}', "New file", "new file", true) { acts.push(Act::NewFile) }
+            if menu_item(ui, '\u{E756}', "Open terminal here", "terminal", true) { acts.push(Act::Terminal) }
             if menu_item(ui, '\u{E8AC}', "Copy folder path", "Ctrl Shift C", true) { acts.push(Act::CopyPath) }
             ui.separator();
             if menu_item(ui, '\u{E7A7}', &undo, "Ctrl Z", can_undo) { acts.push(Act::Undo) }
@@ -1037,10 +1329,16 @@ impl App {
             if menu_item(ui, '\u{E712}', "Windows menu", "", true) { acts.push(Act::FullMenu) }
         });
         let reading = tab.search && tab.roots.iter().any(|r| !matches!(self.indexes.get(r), Some(Some(_))));
-        if tab.visible.is_empty() && (reading || !tab.loading) {
+        let dig = tab.digs();
+        if tab.visible.is_empty() && (reading || dig.is_some() || !tab.loading) {
             let filtered = tab.only != Only::default();
             let (title, detail) = match &tab.error {
                 Some(e) => ("Can't open this folder", e.as_str()),
+                None if dig.is_some() && tab.loading => ("Looking into the files", "What is found shows up here right away"),
+                None if dig == Some(Dig::Text) && tab.filter.trim().is_empty() => ("Type a text that is in the file", "Looks through this folder and all folders in it"),
+                None if dig == Some(Dig::Text) => ("No file here has that text", "Only plain text is looked at, not Word or PDF files"),
+                None if matches!(dig, Some(Dig::Label(_))) => ("Nothing has this label", ""),
+                None if dig == Some(Dig::Same) => ("No two files here are the same", ""),
                 None if reading => ("Reading your drives", "Only the first search waits. You can type now; files show up as each drive is done."),
                 None if tab.search && tab.filter.trim().is_empty() && !filtered => ("Type part of a name", "Or pick a kind, size or date above"),
                 None if filtered => ("Nothing found", "Try a wider kind, size or date"),
@@ -1052,55 +1350,96 @@ impl App {
             ui.painter().text(area.center() + vec2(0.0, 22.0), Align2::CENTER_CENTER, detail, text_font(), t().soft);
             return;
         }
-        let grid = self.set.grid && !tab.search && !tab.space;
-        let measured = tab.space && !tab.search && matches!(self.indexes.get(tab.root()), Some(Some(_)));
+        let grid = tab.view.grid && !slim && !tab.search && !tab.space;
+        let measured = tab.measured && !slim && !tab.search && (tab.space || self.set.bars);
+        let map = tab.space && !tab.search && self.set.map && measured;
+        let sized = glide(ui.ctx(), Id::unique(("sized", tab.id)), measured, 0.2);
         let whole = tab.entries.iter().map(|e| e.size).sum::<u64>().max(1);
-        let shown = since(ui.ctx(), Id::unique("list"), (tab.id, tab.entered, grid));
+        let shown = since(ui.ctx(), list, (tab.id, tab.entered, grid, map));
         let columns = if grid { ((area.width() / TILE.x) as usize).max(1) } else { 1 };
-        let height = if grid { TILE.y } else { ROW };
+        let height = if grid { TILE.y } else if self.set.compact { LOW_ROW } else { ROW };
         tab.columns = columns;
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let mut scroll = egui::ScrollArea::vertical().id_salt(("rows", tab.id)).auto_shrink(false);
-            if std::mem::take(&mut tab.scroll_to_cursor) {
-                let y = (tab.cursor / columns) as f32 * height;
-                if y < tab.scroll || tab.cursor == 0 {
-                    scroll = scroll.vertical_scroll_offset(y);
+            if std::mem::take(&mut tab.scroll_to_cursor) && !map {
+                let y = tab.lines(height, 0.0, 0.0).2;
+                // The heading above the first files comes along.
+                let top = if tab.sections.iter().any(|s| s.first == tab.cursor / columns * columns) { y - HEADING } else { y };
+                if top < tab.scroll || tab.cursor == 0 {
+                    scroll = scroll.vertical_scroll_offset(top);
                 } else if y + height > tab.scroll + area.height() - 56.0 {
                     scroll = scroll.vertical_scroll_offset(y + height + 56.0 - area.height());
                 }
             }
             // Empty lines at the end, so the floating bar never covers the last files.
-            let spare = if grid { 1 } else { 2 };
-            let out = scroll.show_rows(ui, height, tab.visible.len().div_ceil(columns) + spare, |ui, range| {
-                let mut strip = Rect::NOTHING;
-                let first = range.start;
-                for row in range.flat_map(|l| l * columns..(l + 1) * columns) {
-                    if row % columns == 0 {
-                        strip = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover()).0;
+            let spare = if grid { 1.0 } else { 68.0 / height };
+            let out = scroll.show_viewport(ui, |ui, view| {
+                let (corner, wide) = (ui.max_rect().min, ui.available_width());
+                let mut rows = vec![];
+                let (mut lines, total, _) = tab.lines(height, view.top(), view.bottom());
+                if map {
+                    lines.clear();
+                    let whole = Rect::from_min_size(corner, vec2(wide, area.height() - 4.0));
+                    ui.set_height(whole.height());
+                    let mut sizes: Vec<u64> = tab.visible.iter().take(MOST_SQUARES).map(|&i| tab.entries[i].size).collect();
+                    let shown_files = sizes.len();
+                    let rest = tab.visible.iter().skip(MOST_SQUARES).map(|&i| tab.entries[i].size).sum::<u64>();
+                    if rest > 0 {
+                        sizes.push(rest);
                     }
-                    if row >= tab.visible.len() {
-                        continue;
+                    let p = enter(ui.ctx(), shown, 0.2);
+                    for (row, rect) in squares(&sizes, whole).into_iter().enumerate() {
+                        if row == shown_files {
+                            ui.painter().rect_filled(rect.shrink(1.0), 4, shade(24));
+                        } else if rect.width() > 3.0 && rect.height() > 3.0 {
+                            rows.push((row, 0, rect, p));
+                        }
                     }
+                } else {
+                    ui.set_height(total + spare * height);
+                }
+                for (y, line_of) in lines {
+                    let strip = Rect::from_min_size(corner + vec2(0.0, y), vec2(wide, height));
                     // Lines come in one shortly after the other, from where the new folder is.
-                    let late = (row / columns - first).min(14) as f32 * 0.006;
+                    let late = ((y - view.top()) / height).clamp(0.0, 14.0) * 0.006;
                     let p = enter(ui.ctx(), shown - late, 0.16);
+                    match line_of {
+                        Err(name) => line(&ui.painter().clone(), strip.min + vec2(10.0, 18.0) + tab.from * (1.0 - p), wide, &name, FontId::proportional(12.0), t().soft.gamma_multiply(p)),
+                        Ok(first) => {
+                            let end = tab.sections.iter().map(|s| s.first + s.count).find(|e| *e > first).unwrap_or(tab.visible.len());
+                            rows.extend((first..end.min(first + columns)).map(|row| (row, row - first, strip, p)));
+                            0.0
+                        }
+                    };
+                }
+                for (row, column, strip, p) in rows {
                     ui.set_opacity(p);
                     let away = tab.from * (1.0 - p);
-                    let rect = if grid { Rect::from_min_size(strip.min + vec2((row % columns) as f32 * TILE.x, 0.0), TILE) } else { strip }.translate(away);
+                    let rect = if grid { Rect::from_min_size(strip.min + vec2(column as f32 * TILE.x, 0.0), TILE) } else { strip }.translate(away);
                     let (date_x, size_x) = (date_x + away.x, size_x + away.x);
                     let e = &tab.entries[tab.visible[row]];
                     let path = tab.path.join(&e.name);
                     let picked = tab.selected.contains(&e.name);
                     let r = named(ui.interact(rect, ui.scope_id().with(("file", row)), Sense::CLICK | Sense::DRAG), &e.label);
-                    let pill = if grid { rect.shrink(3.0) } else { rect.shrink2(vec2(0.0, 1.0)) };
+                    let pill = if map { rect.shrink(1.0) } else if grid { rect.shrink(3.0) } else { rect.shrink2(vec2(0.0, 1.0)) };
                     let on = glide(ui.ctx(), r.id.with("on"), picked, 0.1);
                     let h = glide(ui.ctx(), r.id.with("hover"), r.hovered(), 0.1);
+                    let label = self.set.labels.get(&path);
+                    let note = label.map_or("", |l| &l.1);
+                    let r = if map {
+                        r.on_hover_text(format!("{}\n{}", e.label, ops::human_size(e.size)))
+                    } else if note.is_empty() { r } else { r.on_hover_text(note) };
+                    if map {
+                        square(ui.painter(), pill, e, h, on);
+                    }
+                    let (h, on) = if map { (0.0, 0.0) } else { (h, on) };
                     ui.painter().rect_filled(pill, 8, t().hover.gamma_multiply(h * (1.0 - on)));
                     ui.painter().rect_filled(pill, 8, t().picked.gamma_multiply(on));
                     let faded = !cut.is_empty() && cut.contains(&path);
                     let tone = if faded || e.hidden { t().soft } else { t().ink };
-                    if grid {
+                    if map {
+                    } else if grid {
                         tile(ui, rect, h, e, &path, tone, &self.thumbs);
                     } else {
                         let at = rect.left_center();
@@ -1117,28 +1456,44 @@ impl App {
                             icon(ui.painter(), at + vec2(20.0, 0.0), c, 15.0, color);
                             ops::human_size(e.size)
                         };
-                        line(ui.painter(), pos2(size_x + 10.0, at.y), 78.0, &size, FontId::proportional(12.5), t().soft);
+                        if slim && e.is_dir {
+                            icon(ui.painter(), rect.right_center() - vec2(12.0, 0.0), '\u{E76C}', 8.0, t().soft);
+                        }
+                        let size = if slim { "" } else { &*size };
+                        line(ui.painter(), pos2(size_x + 10.0, at.y), 78.0, size, FontId::proportional(12.5), t().soft);
                         let mut room = date_x - at.x - 50.0;
-                        if measured {
+                        // In a small window the name matters more.
+                        if measured && (tab.space || room > 340.0) {
                             let share = e.size as f32 / whole as f32;
-                            let bar = Rect::from_min_size(pos2(date_x - 150.0, at.y - 3.0), vec2(90.0, 6.0));
-                            let long = follow(ui.ctx(), r.id.with("share"), share, 0.3) * p;
-                            ui.painter().rect_filled(bar, 3, shade(18));
-                            ui.painter().rect_filled(bar.with_max_x(bar.left() + bar.width() * long), 3, Color32::from_rgb(110, 152, 214));
-                            line(ui.painter(), pos2(bar.right() + 8.0, at.y), 40.0, &format!("{:.0}%", share * 100.0), FontId::proportional(12.0), t().soft);
+                            let bar = Rect::from_min_size(pos2(date_x - 150.0, at.y - 2.0), vec2(90.0, 6.0));
+                            let long = follow(ui.ctx(), r.id.with("share"), share, 0.3) * p * sized;
+                            ui.painter().rect_filled(bar, 3, shade(18).gamma_multiply(sized));
+                            // From 1% on at least a round dot; less would be a sliver.
+                            let long = if share >= 0.005 { (bar.width() * long).max(6.0 * sized) } else { 0.0 };
+                            ui.painter().rect_filled(bar.with_max_x(bar.left() + long), 3, Color32::from_rgb(110, 152, 214));
+                            ui.painter().text(pos2(bar.right() + 40.0, at.y), Align2::RIGHT_CENTER, format!("{:.0}%", share * 100.0), FontId::proportional(12.0), t().soft.gamma_multiply(sized));
                             room -= 156.0;
                         }
                         if tab.search {
                             let w = line(ui.painter(), at + vec2(40.0, 0.0), room * 0.6, &e.label, text_font(), tone) + 12.0;
-                            let folder = path.parent().map_or(String::new(), |p| p.display().to_string());
+                            let folder = match tab.notes.get(&e.name) {
+                                Some((_, text)) if !text.is_empty() => text.clone(),
+                                _ => path.parent().map_or(String::new(), |p| p.display().to_string()),
+                            };
                             line(ui.painter(), at + vec2(40.0 + w, 0.0), room - w, &folder, FontId::proportional(12.0), t().soft);
                         } else {
                             line(ui.painter(), at + vec2(40.0, 0.0), room, &e.label, text_font(), tone);
                         }
-                        line(ui.painter(), pos2(date_x + 10.0, at.y), 155.0, &ops::date(e.modified), FontId::proportional(12.5), t().soft);
+                        if date_x < size_x {
+                            line(ui.painter(), pos2(date_x + 10.0, at.y), 155.0, &ops::date(e.modified), FontId::proportional(12.5), t().soft);
+                        }
                     }
 
-                    if e.is_dir {
+                    if let Some((_, color)) = label.and_then(|l| LABELS.get((l.0 as usize).wrapping_sub(1))) {
+                        let at = if map { pill.right_top() + vec2(-9.0, 9.0) } else if grid { rect.min + vec2(18.0, 16.0) } else { rect.left_center() + vec2(28.0, 7.0) };
+                        ui.painter().circle(at, 4.5, *color, Stroke::new(1.5, t().panel));
+                    }
+                    if e.is_dir && (tab.search || tab.packed.is_none()) {
                         self.zones.borrow_mut().areas.push((rect.intersect(area), Some(path.clone())));
                     }
                     let is_dir = e.is_dir;
@@ -1164,7 +1519,7 @@ impl App {
                     }
                     let e = &tab.entries[tab.visible[row]];
                     let pinned = self.set.pins.contains(&path);
-                    r.context_menu(|ui| file_menu(ui, e, &path, tab.selected.len(), pinned, acts));
+                    r.context_menu(|ui| file_menu(ui, e, &path, tab.selected.len(), pinned, split, tab.packed.is_some() && !tab.search, acts));
                 }
             });
             tab.scroll = out.state.clamped_offset().y;
@@ -1182,7 +1537,7 @@ impl App {
             return;
         };
         let path = tab.path.join(&e.name);
-        let p = enter(ui.ctx(), since(ui.ctx(), Id::unique("previewed"), &path), 0.18);
+        let p = enter(ui.ctx(), since(ui.ctx(), self.own("previewed"), &path), 0.18);
         ui.multiply_opacity(p);
         let inner = pane.shrink(14.0).translate(vec2(0.0, 8.0 * (1.0 - p)));
         let mut facts = vec![ops::date(e.modified)];
@@ -1192,15 +1547,34 @@ impl App {
             _ => {}
         }
         let name = wrapped(ui.painter(), &e.label, inner.width(), 3, bold(), t().ink, false);
-        let below = Rect::from_min_max(pos2(inner.left(), inner.bottom() - name.size().y - 24.0), inner.max);
+        let mut more: Vec<String> = match self.thumbs.facts(ui.ctx(), &path, e.modified).filter(|_| !e.is_dir) {
+            Some(Made::Text(text)) => text.lines().take(6).map(|l| l.replace('\t', "  ")).collect(),
+            _ => vec![],
+        };
+        more.extend(self.set.labels.get(&path).filter(|l| !l.1.is_empty()).map(|l| format!("Note  {}", l.1)));
+        let below = Rect::from_min_max(pos2(inner.left(), inner.bottom() - name.size().y - 24.0 - more.len() as f32 * 17.0), inner.max);
         let top = Rect::from_min_max(inner.min, pos2(inner.right(), below.top() - 12.0));
+        let under = below.top() + name.size().y + 16.0;
         ui.painter().galley(below.min, name, t().ink);
-        line(ui.painter(), below.left_bottom() - vec2(0.0, 8.0), inner.width(), &facts.join("  ·  "), FontId::proportional(12.0), t().soft);
+        for (i, text) in more.iter().enumerate() {
+            line(ui.painter(), pos2(below.left(), under + (i + 1) as f32 * 17.0), inner.width(), text, FontId::proportional(12.0), t().soft);
+        }
+        line(ui.painter(), pos2(below.left(), under), inner.width(), &facts.join("  ·  "), FontId::proportional(12.0), t().soft);
         if e.is_dir {
             folder_icon(ui.painter(), top.center(), 5.0);
         } else if let Some(Made::Text(text)) = self.thumbs.text(ui.ctx(), &path, e.modified) {
-            let p = ui.painter().with_clip_rect(top.intersect(ui.clip_rect()));
-            p.galley(top.min, p.layout(text.to_string(), FontId::monospace(10.5), t().ink, top.width()), t().ink);
+            // Made once per file, as it takes longer than a frame should.
+            let id = self.own("styled");
+            let key = (path.clone(), e.modified, DARKNESS.load(Ordering::Relaxed));
+            let kept = ui.data(|d| d.get_temp::<((PathBuf, u64, u8), std::sync::Arc<LayoutJob>)>(id)).filter(|k| k.0 == key);
+            let job = kept.map_or_else(|| {
+                let job = std::sync::Arc::new(styled(&text, &e.lower, top.width() - 8.0));
+                ui.data_mut(|d| d.insert_temp(id, (key, job.clone())));
+                job
+            }, |k| k.1);
+            ui.scope_builder(UiBuilder::new().max_rect(top), |ui| {
+                egui::ScrollArea::vertical().id_salt(&path).auto_shrink(false).show(ui, |ui| ui.add(egui::Label::new(job).selectable(false)));
+            });
         } else {
             picture(ui, top, 1.0, &e.lower, &path, e.modified, &self.thumbs);
         }
@@ -1212,7 +1586,7 @@ impl App {
         if on {
             self.zones.borrow_mut().areas.push((bar, None));
         }
-        egui::Area::new(Id::unique("actions")).fixed_pos(bar.min).order(egui::Order::Middle).interactable(on).fade_in(false).show(ui.ctx(), |ui| {
+        egui::Area::new(self.own("actions")).fixed_pos(bar.min).order(egui::Order::Middle).interactable(on).fade_in(false).show(ui.ctx(), |ui| {
             ui.set_opacity(up);
             ui.allocate_rect(bar, Sense::CLICK);
             ui.painter().add(SHADOW.as_shape(bar, 14));
@@ -1238,6 +1612,85 @@ impl App {
                 acts.push(Act::Open);
             }
         });
+    }
+
+    fn shortcuts_dialog(&mut self, ctx: &Context) {
+        let Some((waits, said)) = &mut self.shortcuts else { return };
+        let was_waiting = waits.is_some();
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("shortcuts")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(egui::RichText::new("Shortcuts").font(bold()));
+            let hint = if !said.is_empty() { &**said } else if was_waiting { "Press the new keys. Backspace for none, Esc to keep the old ones." } else { "Click one to change it." };
+            ui.label(egui::RichText::new(hint).font(FontId::proportional(12.0)).color(t().soft));
+            ui.add_space(8.0);
+            let high = (ui.ctx().content_rect().height() - 220.0).clamp(120.0, 420.0);
+            egui::ScrollArea::vertical().max_height(high).auto_shrink(false).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (command, label, _) in keys::ALL {
+                    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 12.0, 28.0), Sense::click());
+                    let r = named(r, label);
+                    let on = *waits == Some(command);
+                    let h = glide(ui.ctx(), r.id.with("hover"), on || r.hovered() || r.has_focus(), 0.1);
+                    ui.painter().rect_filled(rect, 8, t().hover.gamma_multiply(h));
+                    line(ui.painter(), rect.left_center() + vec2(10.0, 0.0), 240.0, label, text_font(), t().ink);
+                    let now = keys::of(&self.set.keys, command);
+                    let text = if on { "press keys…" } else if now.is_empty() { "none" } else { now };
+                    let color = if self.set.keys.contains_key(command) || on { t().ink } else { t().soft };
+                    ui.painter().text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, text, FontId::proportional(12.5), color);
+                    if r.clicked() {
+                        (*waits, *said) = (Some(command), String::new());
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                close = ui.button("Done").clicked();
+                if ui.add_enabled(!self.set.keys.is_empty(), egui::Button::new("Back to the usual ones")).clicked() {
+                    self.set.keys.clear();
+                    (*waits, *said) = (None, String::new());
+                }
+            });
+        });
+        if close || modal.should_close() {
+            self.shortcuts = None;
+        }
+    }
+
+    fn note_dialog(&mut self, ctx: &Context) {
+        let Some((paths, note)) = &mut self.noting else { return };
+        let mut finish = None;
+        let modal = egui::Modal::new(Id::unique("note")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(18)).show(ctx, |ui| {
+            ui.set_width(320.0);
+            let of = if let [one] = &paths[..] { name_of(one) } else { format!("{} items", paths.len()) };
+            ui.add(egui::Label::new(egui::RichText::new(format!("Note on {of}")).font(bold())).truncate());
+            ui.add_space(8.0);
+            let edit = ui.add(egui::TextEdit::singleline(note).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() || enter {
+                    finish = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    finish = Some(false);
+                }
+            });
+        });
+        if finish == Some(true) {
+            let (paths, note) = (std::mem::take(paths), note.trim().to_owned());
+            for path in paths {
+                self.set.labels.entry(path).or_default().1 = note.clone();
+            }
+            self.set.labels.retain(|_, l| *l != (0, String::new()));
+            self.remember();
+        }
+        if finish.is_some() || modal.should_close() {
+            self.noting = None;
+        }
     }
 
     fn rename_dialog(&mut self, ctx: &Context) {
@@ -1269,6 +1722,7 @@ impl App {
             }
             match ops::rename(path, name) {
                 Ok(new) => {
+                    self.tabs[self.active].renamed(path, &new);
                     let moves = vec![(path.clone(), new.clone())];
                     self.did("rename", moves);
                     let tab = &mut self.tabs[self.active];
@@ -1290,20 +1744,33 @@ impl App {
     }
 
     fn rename_many_dialog(&mut self, ctx: &Context, acts: &mut Vec<Act>) {
-        let Some((paths, pattern)) = &mut self.renaming_many else { return };
+        let Some((paths, naming)) = &mut self.renaming_many else { return };
         let mut finish = None;
         let modal = egui::Modal::new(Id::unique("rename many")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(18)).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.label(egui::RichText::new(format!("Rename {} items", paths.len())).font(bold()));
-            ui.label(egui::RichText::new("* is the old name, # is a number").font(FontId::proportional(12.0)).color(t().soft));
-            ui.add_space(8.0);
-            let edit = ui.add(egui::TextEdit::singleline(pattern).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
+            ui.add_space(4.0);
+            let mut switched = false;
+            ui.horizontal(|ui| {
+                switched |= ui.selectable_value(&mut naming.replace, false, "New names").clicked();
+                switched |= ui.selectable_value(&mut naming.replace, true, "Find and replace").clicked();
+            });
+            ui.add_space(4.0);
+            let mut field = |text: &mut String, hint: &str| ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
+            let edits = if naming.replace {
+                vec![field(&mut naming.find, "Find"), field(&mut naming.with, "Replace with (empty takes it out)")]
+            } else {
+                vec![field(&mut naming.pattern, "New name")]
+            };
+            let enter = edits.iter().any(|e| e.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+            if switched || ui.memory(|m| m.focused()).is_none() && !enter {
+                edits[0].request_focus();
             }
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let names = ops::new_names(paths, naming);
+            let hint = if naming.replace { format!("{} of {} change. Endings like .jpg stay.", names.len(), paths.len()) } else { "* is the old name, # is a number".into() };
+            ui.label(egui::RichText::new(hint).font(FontId::proportional(12.0)).color(t().soft));
             ui.add_space(6.0);
-            for (path, new) in ops::new_names(paths, pattern).iter().take(5) {
+            for (path, new) in names.iter().take(5) {
                 ui.add(egui::Label::new(egui::RichText::new(format!("{}  →  {new}", name_of(path))).font(FontId::proportional(12.0)).color(t().soft)).truncate());
             }
             ui.add_space(10.0);
@@ -1317,7 +1784,7 @@ impl App {
             });
         });
         if finish == Some(true) {
-            acts.push(Act::RenameMany(pattern.clone()));
+            acts.push(Act::RenameMany(naming.clone()));
         } else if finish == Some(false) || modal.should_close() {
             self.renaming_many = None;
         }
@@ -1374,5 +1841,158 @@ fn resize_edges(ui: &Ui, full: Rect) {
     ui.ctx().set_cursor_icon(cursor);
     if ui.input(|i| i.pointer.primary_pressed()) {
         ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+    }
+}
+
+/// Rectangles in `area` as big as their share, close to squares. Biggest first looks best.
+fn squares(sizes: &[u64], area: Rect) -> Vec<Rect> {
+    let total: u64 = sizes.iter().sum();
+    let scale = area.area() as f64 / total.max(1) as f64;
+    let (mut left, mut out, mut at) = (area, Vec::with_capacity(sizes.len()), 0);
+    while at < sizes.len() {
+        // One row along the shorter side, with as many as make it less stretched.
+        let side = left.width().min(left.height()).max(1.0) as f64;
+        let worst = |sum: f64, big: f64, small: f64| (side * side * big / (sum * sum)).max(sum * sum / (side * side * small));
+        let first = (sizes[at] as f64 * scale).max(1e-6);
+        let (mut sum, mut small, mut big, mut end) = (first, first, first, at + 1);
+        while end < sizes.len() {
+            let next = (sizes[end] as f64 * scale).max(1e-6);
+            if worst(sum + next, big.max(next), small.min(next)) > worst(sum, big, small) {
+                break;
+            }
+            (sum, small, big, end) = (sum + next, small.min(next), big.max(next), end + 1);
+        }
+        let thick = (sum / side) as f32;
+        let upright = left.width() >= left.height();
+        let mut along = if upright { left.top() } else { left.left() };
+        for size in &sizes[at..end] {
+            let long = ((*size as f64 * scale).max(1e-6) / sum * side) as f32;
+            out.push(if upright {
+                Rect::from_min_size(pos2(left.left(), along), vec2(thick, long))
+            } else {
+                Rect::from_min_size(pos2(along, left.top()), vec2(long, thick))
+            });
+            along += long;
+        }
+        if upright { left.min.x += thick } else { left.min.y += thick }
+        at = end;
+    }
+    out
+}
+
+/// Text for the preview: code in colours, Markdown as it is meant to look.
+fn styled(text: &str, lower: &str, width: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width;
+    let dark = DARKNESS.load(Ordering::Relaxed) > 127;
+    let tone = |light: [u8; 3], night: [u8; 3]| { let [r, g, b] = if dark { night } else { light }; Color32::from_rgb(r, g, b) };
+    let ext = lower.rsplit_once('.').map_or("", |x| x.1);
+    if ext == "md" {
+        let mut code = false;
+        for l in text.lines() {
+            let plain = l.trim_start();
+            if plain.starts_with("```") {
+                code = !code;
+                continue;
+            }
+            let marks = plain.chars().take_while(|c| *c == '#').count();
+            if code {
+                job.append(l, 0.0, TextFormat::simple(FontId::monospace(10.5), t().soft));
+            } else if (1..=6).contains(&marks) && plain[marks..].starts_with(' ') {
+                job.append(plain[marks..].trim(), 0.0, TextFormat::simple(FontId::new([17.0, 15.0, 13.5][marks.min(3) - 1], bold().family), t().ink));
+            } else {
+                let point = plain.strip_prefix("- ").or(plain.strip_prefix("* "));
+                if point.is_some() {
+                    job.append("•  ", (l.len() - plain.len()) as f32 * 4.0, TextFormat::simple(FontId::proportional(12.0), t().soft));
+                }
+                for (i, part) in point.unwrap_or(plain).split("**").enumerate() {
+                    let font = if i % 2 == 1 { FontId::new(12.0, bold().family) } else { FontId::proportional(12.0) };
+                    job.append(&part.replace('`', ""), 0.0, TextFormat::simple(font, t().ink));
+                }
+            }
+            job.append("\n", 0.0, TextFormat::default());
+        }
+        return job;
+    }
+    let mut put = |text: &str, color| job.append(text, 0.0, TextFormat::simple(FontId::monospace(10.5), color));
+    let is_code = crate::search::kind_of(lower, false).is_some_and(|k| KINDS[k].name == "Code") || matches!(ext, "bat" | "cmd" | "ps1" | "ini" | "xml" | "rb" | "php" | "lua" | "kt" | "swift");
+    if !is_code {
+        put(text, t().ink);
+        return job;
+    }
+    // shortcut: the same words for every language, and no strings over several lines; use a real highlighter if that looks wrong
+    const WORDS: &[&str] = &[
+        "as", "async", "await", "bool", "break", "case", "catch", "char", "class", "const", "continue", "def", "default", "do", "elif", "else", "enum",
+        "except", "export", "extends", "extern", "false", "False", "finally", "fn", "for", "from", "func", "function", "if", "impl", "import", "in", "int",
+        "interface", "lambda", "let", "loop", "match", "mod", "move", "mut", "new", "None", "null", "package", "private", "pub", "public", "raise", "ref",
+        "return", "self", "Self", "static", "string", "struct", "super", "switch", "this", "throw", "trait", "true", "True", "try", "type", "unsafe", "use",
+        "using", "var", "void", "where", "while", "with", "yield",
+    ];
+    let mark = match ext {
+        "py" | "toml" | "yaml" | "yml" | "sh" | "ps1" | "rb" => "#",
+        "sql" | "lua" => "--",
+        "ini" => ";",
+        _ => "//",
+    };
+    let (word, quote, number) = (tone([150, 60, 170], [200, 150, 230]), tone([40, 125, 70], [140, 200, 140]), tone([180, 95, 20], [230, 175, 110]));
+    let mut inside = false;
+    for l in text.split_inclusive('\n') {
+        let mut rest = l;
+        while let Some(c) = rest.chars().next() {
+            let (end, color) = if inside || (mark == "//" && rest.starts_with("/*")) {
+                let end = rest.find("*/").map(|i| i + 2);
+                inside = end.is_none();
+                (end.unwrap_or(rest.len()), t().soft)
+            } else if rest.starts_with(mark) {
+                (rest.len(), t().soft)
+            } else if c == '"' || (c == '\'' && mark != "//") {
+                let mut escaped = false;
+                let end = rest.char_indices().skip(1).find(|(_, x)| {
+                    let found = *x == c && !escaped;
+                    escaped = *x == '\\' && !escaped;
+                    found
+                });
+                (end.map_or(rest.len(), |e| e.0 + 1), quote)
+            } else if c.is_alphanumeric() || c == '_' {
+                let end = rest.find(|x: char| !x.is_alphanumeric() && x != '_').unwrap_or(rest.len());
+                (end, if c.is_ascii_digit() { number } else if WORDS.contains(&&rest[..end]) { word } else { t().ink })
+            } else {
+                // At least this letter, up to where one of the above may start.
+                let next = rest.char_indices().skip(1).find(|(i, x)| x.is_alphanumeric() || matches!(x, '_' | '"' | '\'') || rest[*i..].starts_with(mark) || rest[*i..].starts_with("/*"));
+                (next.map_or(rest.len(), |n| n.0), t().ink)
+            };
+            put(&rest[..end], color);
+            rest = &rest[end..];
+        }
+    }
+    job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_fills_its_area() {
+        let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(600.0, 400.0));
+        let sizes = [6_000_000_000, 6_000_000, 4_000_000, 3, 0, 9_000_000_000];
+        let all = squares(&sizes, area);
+        let total: u64 = sizes.iter().sum();
+        for (rect, size) in all.iter().zip(sizes) {
+            assert!((rect.area() - 240_000.0 * size as f32 / total as f32).abs() < 1.0, "{rect:?}");
+            assert!(area.expand(0.5).contains_rect(*rect), "{rect:?}");
+        }
+        let even = squares(&[1; 6], area);
+        assert!(even.iter().all(|r| r.width() / r.height() < 2.1 && r.height() / r.width() < 2.1));
+        assert!(squares(&[], area).is_empty());
+    }
+
+    #[test]
+    fn colours_keep_every_letter() {
+        let code = "fn a() { let s = \"x \\\" // no\"; } // yes é\n/* two\nlines */ 12 'q\n";
+        for name in ["a.rs", "a.py", "a.sql", "a.txt"] {
+            assert_eq!(styled(code, name, 200.0).text, code, "{name}");
+        }
+        assert_eq!(styled("# Big\n- **one** `two`\n```\n# x\n```", "a.md", 200.0).text, "Big\n•  one two\n# x\n");
     }
 }
