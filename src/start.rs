@@ -10,6 +10,7 @@ use std::time::Duration;
 use std::{fs, io};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
@@ -322,17 +323,35 @@ pub fn watch(process: u32, folder: Option<&OsStr>) {
     unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("FROSTY FILES").as_ptr(), MB_ICONWARNING | MB_SETFOREGROUND) };
 }
 
+/// The version Windows shows for a program, as one number. None if it isn't there or has none.
+fn version(exe: &Path) -> Option<u64> {
+    let (exe, mut info, mut len) = (wide(exe), null_mut(), 0);
+    unsafe {
+        let mut data = vec![0u8; GetFileVersionInfoSizeW(exe.as_ptr(), null_mut()) as usize];
+        if data.is_empty()
+            || GetFileVersionInfoW(exe.as_ptr(), 0, data.len() as u32, data.as_mut_ptr().cast()) == 0
+            || VerQueryValueW(data.as_ptr().cast(), wide("\\").as_ptr(), &mut info, &mut len) == 0
+            || (len as usize) < size_of::<VS_FIXEDFILEINFO>()
+        {
+            return None;
+        }
+        let info = info.cast::<VS_FIXEDFILEINFO>().read_unaligned();
+        Some((info.dwFileVersionMS as u64) << 32 | info.dwFileVersionLS as u64)
+    }
+}
+
 /// Brings the copy Windows starts up to date when a newer build is run.
 pub fn update() {
     // What an update had to leave, as it was still running.
     if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(exe.with_extension("old"));
     }
-    let changed = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    // By version first: an old download that was just unpacked has a new date.
+    let age = |p: &Path| (version(p), fs::metadata(p).and_then(|m| m.modified()).ok());
     if std::env::var_os("FILES_SETTINGS").is_none()
         && is_default()
         && let (Some(to), Ok(from)) = (installed(), std::env::current_exe())
-        && changed(&from) > changed(&to)
+        && age(&from) > age(&to)
     {
         let _ = install(&to);
     }
@@ -350,6 +369,14 @@ mod tests {
         is("D:\"", "D:\\");
         is("D:\" ", "D:\\");
         is("D:\\", "D:\\");
+    }
+
+    #[test]
+    fn reads_versions() {
+        let [a, b, c, _] = env!("CARGO_PKG_VERSION").split('.').chain(["0"]).map(|n| n.parse::<u64>().unwrap()).collect::<Vec<_>>()[..] else { panic!() };
+        assert_eq!(version(&std::env::current_exe().unwrap()), Some(a << 48 | b << 32 | c << 16));
+        assert_eq!(version(Path::new("Cargo.toml")), None);
+        assert_eq!(version(Path::new("not there")), None);
     }
 
     #[test]
