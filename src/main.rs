@@ -309,6 +309,8 @@ pub enum Act {
     Only(Only),
     /// Have Windows open folders in this app, or in Explorer again.
     Default,
+    /// Close, and have Explorer open folders again.
+    Quit,
     /// Show or hide the size bars in normal lists.
     Bars,
     /// Turn the space finder on or off.
@@ -1577,6 +1579,10 @@ impl App {
                     self.say(if self.default { "Windows now opens folders here." } else { "Windows opens folders in Explorer again." }.into());
                 }
                 Err(e) => self.say(format!("Couldn't change what opens folders: {e}")),
+            },
+            Act::Quit => match if start::is_default() { start::set_default(false) } else { Ok(()) } {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.say(format!("Couldn't bring File Explorer back: {e}")),
             },
             Act::Bars => {
                 self.set.bars = !self.set.bars;
@@ -3118,6 +3124,18 @@ mod tests {
         assert_eq!(s.picked(), ["sub"]);
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sorts_by_type() {
+        let entry = |name: &str, dir| ops::packed(name.into(), dir, 0, None);
+        let mut all = [entry("b.txt", false), entry("a.exe", false), entry("z", true), entry("a.txt", false), entry("none", false)];
+        assert!(all.iter().all(|e| !ops::type_of(e).is_empty()));
+        assert_ne!(ops::type_of(&all[0]), ops::type_of(&all[1]));
+        // Names differ by language, so only what holds in all: a folder first, the same types together.
+        ops::sort(&mut all, SortBy::Type, false);
+        let at = |name: &str| all.iter().position(|e| e.label == name).unwrap();
+        assert_eq!((at("z"), at("b.txt")), (0, at("a.txt") + 1));
     }
 
     #[test]

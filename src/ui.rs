@@ -729,6 +729,8 @@ impl App {
             ui.separator();
             if menu_item(ui, '\u{E765}', "Shortcuts…", "", true) { acts.push(Act::Shortcuts) }
             if menu_item(ui, mark(self.default), "Open folders from Windows here", "", true) { acts.push(Act::Default) }
+            ui.separator();
+            if menu_item(ui, '\u{E7E8}', "Quit to File Explorer", "", true) { acts.push(Act::Quit) }
         });
         y += 8.0;
 
@@ -1015,10 +1017,13 @@ impl App {
         }
         // Columns, measured from the right edge.
         let size_x = area.right() - 90.0;
-        let date_x = if narrow { size_x } else { size_x - 170.0 };
+        // In a small window the name matters more.
+        let type_x = if area.width() < 720.0 { size_x } else { size_x - 150.0 };
+        let date_x = if narrow { size_x } else { type_x - 170.0 };
         for (label, by, left, right) in [
             ("Name", SortBy::Name, head.left(), date_x - 10.0),
-            ("Modified", SortBy::Modified, date_x, size_x - 10.0),
+            ("Modified", SortBy::Modified, date_x, type_x - 10.0),
+            ("Type", SortBy::Type, type_x, size_x - 10.0),
             ("Size", SortBy::Size, size_x, head.right()),
         ] {
             if right < left {
@@ -1041,7 +1046,7 @@ impl App {
         ui.painter().hline(area.x_range(), head.bottom(), Stroke::new(1.0, shade(14)));
 
         let list = Rect::from_min_max(pos2(area.left(), head.bottom() + 4.0), area.max - vec2(0.0, 32.0));
-        self.rows(ui, list, Some((date_x, size_x)), acts);
+        self.rows(ui, list, Some((date_x, type_x, size_x)), acts);
         self.below(ui, area, acts);
     }
 
@@ -1183,7 +1188,7 @@ impl App {
         }
         x += 32.0;
         drop_down(&sort).show(|ui| {
-            for (label, by) in [("Name", SortBy::Name), ("Modified", SortBy::Modified), ("Size", SortBy::Size)] {
+            for (label, by) in [("Name", SortBy::Name), ("Modified", SortBy::Modified), ("Type", SortBy::Type), ("Size", SortBy::Size)] {
                 let mark = match tab.view.sort == by {
                     true if tab.view.descending => '\u{E74B}',
                     true => '\u{E74A}',
@@ -1347,9 +1352,9 @@ impl App {
     }
 
     /// `ends` is where the date and size go; without them only names are shown.
-    fn rows(&mut self, ui: &mut Ui, area: Rect, ends: Option<(f32, f32)>, acts: &mut Vec<Act>) {
+    fn rows(&mut self, ui: &mut Ui, area: Rect, ends: Option<(f32, f32, f32)>, acts: &mut Vec<Act>) {
         let slim = ends.is_none();
-        let (date_x, size_x) = ends.unwrap_or((area.right() - 12.0, area.right() - 12.0));
+        let (date_x, type_x, size_x) = ends.unwrap_or([area.right() - 12.0; 3].into());
         let cut = if self.cut.1 == ops::clip_version() { &self.cut.0[..] } else { &[] };
         let split = self.split.is_some();
         let list = self.own("list");
@@ -1470,7 +1475,7 @@ impl App {
                     ui.set_opacity(p);
                     let away = tab.from * (1.0 - p);
                     let rect = if grid { Rect::from_min_size(strip.min + vec2(column as f32 * TILE.x, 0.0), TILE) } else { strip }.translate(away);
-                    let (date_x, size_x) = (date_x + away.x, size_x + away.x);
+                    let (date_x, type_x, size_x) = (date_x + away.x, type_x + away.x, size_x + away.x);
                     let e = &tab.entries[tab.visible[row]];
                     let path = tab.path.join(&e.name);
                     let picked = tab.selected.contains(&e.name);
@@ -1537,6 +1542,9 @@ impl App {
                         } else {
                             line(ui.painter(), at + vec2(40.0, 0.0), room, &e.label, text_font(), tone);
                         }
+                        if type_x < size_x {
+                            line(ui.painter(), pos2(type_x + 10.0, at.y), 135.0, &ops::type_of(e), FontId::proportional(12.5), t().soft);
+                        }
                         if date_x < size_x {
                             line(ui.painter(), pos2(date_x + 10.0, at.y), 155.0, &ops::date(e.modified), FontId::proportional(12.5), t().soft);
                         }
@@ -1593,7 +1601,7 @@ impl App {
         let p = enter(ui.ctx(), since(ui.ctx(), self.own("previewed"), &path), 0.18);
         ui.multiply_opacity(p);
         let inner = pane.shrink(14.0).translate(vec2(0.0, 8.0 * (1.0 - p)));
-        let mut facts = vec![ops::date(e.modified)];
+        let mut facts = vec![ops::type_of(e).to_string(), ops::date(e.modified)];
         match self.sizes.get(&path) {
             Some(Some(size)) => facts.push(ops::human_size(*size)),
             _ if !e.is_dir => facts.push(ops::human_size(e.size)),

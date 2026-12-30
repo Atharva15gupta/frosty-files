@@ -1,15 +1,17 @@
 //! Everything that touches the disk. No UI code here.
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::{fs, io};
 
-use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetLongPathNameW, GetShortPathNameW, MoveFileW};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetLongPathNameW, GetShortPathNameW, MoveFileW};
 use windows_sys::Win32::UI::Shell::{
-    ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND, AssocIsDangerous, AssocQueryStringW, CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, SHGetKnownFolderPath, ShellExecuteW,
+    ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND, AssocIsDangerous, AssocQueryStringW, CFSTR_PREFERREDDROPEFFECT, DROPFILES, DragQueryFileW, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GlobalFree, HWND, SYSTEMTIME};
 use windows_sys::Win32::System::DataExchange::{
@@ -45,6 +47,7 @@ pub struct Entry {
 pub enum SortBy {
     Name,
     Modified,
+    Type,
     Size,
 }
 
@@ -165,12 +168,42 @@ fn natural_key(lower: &str) -> String {
     key
 }
 
+/// What Windows calls this type of file, such as "Text Document".
+pub fn type_of(e: &Entry) -> Arc<str> {
+    static KNOWN: Mutex<BTreeMap<String, Arc<str>>> = Mutex::new(BTreeMap::new());
+    let ending = ending(e);
+    let mut known = KNOWN.lock().unwrap();
+    if let Some(name) = known.get(ending) {
+        return name.clone();
+    }
+    // Goes by the ending alone, so it doesn't touch the file.
+    let (name, kind) = if e.is_dir { ("folder".into(), FILE_ATTRIBUTE_DIRECTORY) } else { (format!("file{ending}"), FILE_ATTRIBUTE_NORMAL) };
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    unsafe { SHGetFileInfoW(wide(OsStr::new(&name)).as_ptr(), kind, &mut info, size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) };
+    let len = info.szTypeName.iter().position(|c| *c == 0).unwrap_or(0);
+    let name: Arc<str> = String::from_utf16_lossy(&info.szTypeName[..len]).into();
+    known.insert(ending.to_owned(), name.clone());
+    name
+}
+
+/// With its dot, or "/" for a folder.
+fn ending(e: &Entry) -> &str {
+    if e.is_dir { "/" } else { e.lower.rfind('.').map_or("", |i| &e.lower[i..]) }
+}
+
 pub fn sort(entries: &mut [Entry], by: SortBy, descending: bool) {
+    // Looked up once per type, not at every comparison.
+    let types: HashMap<String, Arc<str>> = if by == SortBy::Type {
+        entries.iter().map(|e| (ending(e), e)).collect::<HashMap<_, _>>().into_iter().map(|(k, e)| (k.to_owned(), type_of(e))).collect()
+    } else {
+        HashMap::new()
+    };
     entries.sort_unstable_by(|a, b| {
         let name = || a.sort_key.cmp(&b.sort_key).then_with(|| a.name.cmp(&b.name));
         let order = match by {
             SortBy::Name => name(),
             SortBy::Modified => a.modified.cmp(&b.modified).then_with(name),
+            SortBy::Type => types[ending(a)].cmp(&types[ending(b)]).then_with(name),
             SortBy::Size => a.size.cmp(&b.size).then_with(name),
         };
         let order = if descending { order.reverse() } else { order };

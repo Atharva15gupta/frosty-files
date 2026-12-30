@@ -55,7 +55,7 @@ impl Default for Settings {
     }
 }
 
-const SORTS: [(&str, SortBy); 3] = [("name", SortBy::Name), ("modified", SortBy::Modified), ("size", SortBy::Size)];
+const SORTS: [(&str, SortBy); 4] = [("name", SortBy::Name), ("modified", SortBy::Modified), ("type", SortBy::Type), ("size", SortBy::Size)];
 const GROUPS: [(&str, GroupBy); 4] = [("none", GroupBy::Nothing), ("kind", GroupBy::Kind), ("date", GroupBy::Date), ("size", GroupBy::Size)];
 /// The oldest are forgotten first.
 const VIEWS: usize = 500;
