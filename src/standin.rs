@@ -21,7 +21,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_SHOW, FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetMessageW,
     GetWindowLongPtrW, HWND_MESSAGE, IsWindow, IsWindowVisible, LWA_ALPHA, PostMessageW, PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowLongPtrW, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WM_DESTROY, WNDCLASSW,
     WS_EX_LAYERED,
@@ -52,6 +52,9 @@ pub fn stop() {
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_DESTROY {
+            // Here, as a new helper that waits for this hides them again right after.
+            // The visible ones are being taken over, and show again by themselves.
+            windows().into_iter().filter(|h| IsWindowVisible(*h) == 0).for_each(reveal);
             PostQuitMessage(0);
         }
         DefWindowProcW(hwnd, msg, w, l)
@@ -66,15 +69,14 @@ pub fn run() {
     }
     unsafe {
         let mut seen = HashSet::new();
-        let (class, mut at) = (start::wide("CabinetWClass"), null_mut());
-        loop {
-            at = FindWindowExW(null_mut(), at, class.as_ptr(), null());
-            if at.is_null() {
-                break;
-            }
+        for at in windows() {
             // Windows keeps a hidden one ready and only shows it at Win+E: that one is new.
             if IsWindowVisible(at) != 0 {
                 seen.insert(at as isize);
+                // In case an earlier helper was ended by force.
+                reveal(at);
+            } else {
+                hide(at);
             }
         }
         *SEEN.lock().unwrap() = Some(seen);
@@ -82,7 +84,7 @@ pub fn run() {
         let class = WNDCLASSW { lpfnWndProc: Some(window), lpszClassName: name.as_ptr(), ..std::mem::zeroed() };
         RegisterClassW(&class);
         CreateWindowExW(0, name.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null());
-        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, null_mut(), Some(shown), 0, 0, WINEVENT_OUTOFCONTEXT);
+        SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, null_mut(), Some(changed), 0, 0, WINEVENT_OUTOFCONTEXT);
         let mut msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             DispatchMessageW(&msg);
@@ -92,9 +94,9 @@ pub fn run() {
     }
 }
 
-unsafe extern "system" fn shown(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
     // 0 is the window itself, not something in it.
-    if object != 0 {
+    if object != 0 || event == EVENT_OBJECT_DESTROY {
         return;
     }
     let mut class = [0u16; 32];
@@ -102,12 +104,21 @@ unsafe extern "system" fn shown(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i3
     if String::from_utf16_lossy(&class[..len]) != "CabinetWClass" {
         return;
     }
+    // Before it shows, or it would flash by.
+    if event == EVENT_OBJECT_CREATE {
+        return hide(hwnd);
+    }
     let mut seen = SEEN.lock().unwrap();
     let seen = seen.get_or_insert_default();
     // Windows gives the numbers of closed windows to new ones.
     seen.retain(|h| unsafe { IsWindowVisible(*h as HWND) } != 0);
+    if !seen.insert(hwnd as isize) {
+        return;
+    }
     // Shift is the way to get Explorer itself.
-    if seen.insert(hwnd as isize) && unsafe { GetAsyncKeyState(VK_SHIFT as i32) } >= 0 {
+    if unsafe { GetAsyncKeyState(VK_SHIFT as i32) } < 0 {
+        reveal(hwnd);
+    } else {
         let hwnd = hwnd as isize;
         BUSY.fetch_add(1, SeqCst);
         std::thread::spawn(move || {
@@ -121,26 +132,37 @@ unsafe extern "system" fn shown(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i3
     }
 }
 
-/// Makes a window see-through until this is dropped, so that it doesn't flash by.
-struct Unseen(HWND, isize);
+/// All of Explorer's windows, also the hidden ones.
+fn windows() -> Vec<HWND> {
+    let class = start::wide("CabinetWClass");
+    let next = |at: HWND| Some(unsafe { FindWindowExW(null_mut(), at, class.as_ptr(), null()) }).filter(|h| !h.is_null());
+    std::iter::successors(next(null_mut()), |at| next(*at)).collect()
+}
 
-impl Unseen {
-    fn new(hwnd: HWND) -> Self {
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as isize);
-            SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
-            Unseen(hwnd, style)
+/// Makes a window see-through, whether it shows already or not.
+fn hide(hwnd: HWND) {
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED as isize);
+        SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    }
+}
+
+fn reveal(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & WS_EX_LAYERED as isize != 0 {
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as isize));
         }
     }
 }
 
+/// Shows the window again at the end, if it is still there.
+struct Unseen(HWND);
+
 impl Drop for Unseen {
     fn drop(&mut self) {
-        unsafe {
-            SetLayeredWindowAttributes(self.0, 0, 255, LWA_ALPHA);
-            SetWindowLongPtrW(self.0, GWL_EXSTYLE, self.1);
-        }
+        reveal(self.0);
     }
 }
 
@@ -171,7 +193,8 @@ fn ours(shown: &str) -> Option<Option<PathBuf>> {
 
 fn take(hwnd: isize) {
     let hwnd = hwnd as HWND;
-    let unseen = Unseen::new(hwnd);
+    hide(hwnd);
+    let _unseen = Unseen(hwnd);
     let Some((view, shown)) = wait(3000, || view(hwnd).ok()) else { return };
     let Some(mut open) = ours(&shown) else { return };
     if open.is_some()
@@ -184,8 +207,6 @@ fn take(hwnd: isize) {
         unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         wait(3000, || unsafe { IsWindow(hwnd) == 0 }.then_some(()));
     }
-    // Visible again if it is still there.
-    drop(unseen);
 }
 
 fn text(name: PWSTR) -> windows::core::Result<String> {
