@@ -3027,6 +3027,21 @@ mod tests {
     }
 
     #[test]
+    fn gear_opens_its_menu() {
+        let (mut s, dir) = Sim::new("gear");
+        s.settle();
+        assert!(!egui::Popup::is_any_open(&s.ctx));
+        let pos = pos2(188.0, 86.0);
+        s.frame(Modifiers::NONE, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            s.frame(Modifiers::NONE, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        assert!(egui::Popup::is_any_open(&s.ctx));
+        drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn row_menu_opens_and_labels() {
         let (mut s, dir) = Sim::new("menu");
         s.click(1, PointerButton::Secondary, Modifiers::NONE);

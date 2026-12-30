@@ -32,6 +32,8 @@ const MOST_SQUARES: usize = 150;
 
 const SIDEBAR: f32 = 214.0;
 const TITLE: f32 = 40.0;
+/// Where the side bar starts, below the name.
+const NAME: f32 = 66.0;
 const ROW: f32 = 34.0;
 const LOW_ROW: f32 = 26.0;
 const EDGE: f32 = 6.0;
@@ -507,7 +509,7 @@ impl App {
         let front = self.active;
         let mut next = front;
         self.title_bar(ui, full, acts);
-        self.sidebar(ui, Rect::from_min_max(full.min + vec2(0.0, TITLE), pos2(full.left() + SIDEBAR, full.bottom())), acts);
+        self.sidebar(ui, Rect::from_min_max(full.min + vec2(0.0, NAME), pos2(full.left() + SIDEBAR, full.bottom())), acts);
         for (side, tab, rect) in sides {
             ui.painter().rect_filled(rect, 10, t().panel);
             (self.side, self.active, self.focused) = (side, tab, tab == front);
@@ -554,28 +556,7 @@ impl App {
         } else if drag.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        name(ui, bar.min + vec2(18.0, 5.0));
-
-        let gear = Rect::from_center_size(pos2(full.left() + SIDEBAR - 26.0, bar.center().y + 2.0), Vec2::splat(28.0));
-        let gear = icon_button(ui, gear, '\u{E713}', "Settings", true);
-        drop_down(&gear).show(|ui| {
-            let mark = |on: bool| if on { '\u{E73E}' } else { ' ' };
-            let (grid, columns) = (self.tabs[self.active].view.grid, self.set.columns);
-            if menu_item(ui, mark(!grid && !columns), "List", "Ctrl 1", true) { acts.push(Act::Grid(false)) }
-            if menu_item(ui, mark(grid && !columns), "Grid with pictures", "Ctrl 2", true) { acts.push(Act::Grid(true)) }
-            if menu_item(ui, mark(columns), "Columns", "Ctrl 3", true) { acts.push(Act::Columns) }
-            ui.separator();
-            if menu_item(ui, mark(self.split.is_some()), "Two folders", "Ctrl \\", true) { acts.push(Act::Split) }
-            if self.split.is_some() && menu_item(ui, ' ', "Select differences", "", true) { acts.push(Act::Compare) }
-            if menu_item(ui, mark(self.set.compact), "Small rows", "small rows", true) { acts.push(Act::Compact) }
-            if menu_item(ui, mark(self.set.preview), "Preview pane", "Space", true) { acts.push(Act::Preview) }
-            if menu_item(ui, mark(self.set.bars), "Size bars", "", true) { acts.push(Act::Bars) }
-            if menu_item(ui, mark(self.set.hidden), "Hidden files", "Ctrl H", true) { acts.push(Act::Hidden) }
-            if menu_item(ui, mark(self.set.dark), "Dark mode", "Ctrl D", true) { acts.push(Act::Dark) }
-            ui.separator();
-            if menu_item(ui, '\u{E765}', "Shortcuts…", "", true) { acts.push(Act::Shortcuts) }
-            if menu_item(ui, mark(self.default), "Open folders from Windows here", "", true) { acts.push(Act::Default) }
-        });
+        name(ui, bar.min + vec2(16.0, 13.0));
 
         let mut x = bar.right();
         for (c, label, cmd) in [
@@ -677,7 +658,9 @@ impl App {
             *y += h + 2.0;
             r
         };
-        let new = row(&mut y, 32.0);
+        let mut new = row(&mut y, 32.0);
+        let gear = Rect::from_min_max(pos2(new.right() - 32.0, new.top()), new.max);
+        new.max.x = gear.left() - 6.0;
         let r = named(ui.interact(new, ui.scope_id().with("new"), Sense::click()), "New");
         let menu = drop_down(&r);
         let open = glide(ui.ctx(), r.id.with("open"), menu.is_open(), 0.15);
@@ -692,6 +675,26 @@ impl App {
             if menu_item(ui, '\u{E737}', "Tab", "Ctrl T", true) { acts.push(Act::NewTab(self.tabs[self.active].path.clone())) }
             ui.separator();
             if menu_item(ui, '\u{E756}', "Terminal here", "terminal", true) { acts.push(Act::Terminal) }
+        });
+        ui.painter().rect_filled(gear, 9, shade(15));
+        let gear = icon_button(ui, gear, '\u{E713}', "Settings", true);
+        drop_down(&gear).show(|ui| {
+            let mark = |on: bool| if on { '\u{E73E}' } else { ' ' };
+            let (grid, columns) = (self.tabs[self.active].view.grid, self.set.columns);
+            if menu_item(ui, mark(!grid && !columns), "List", "Ctrl 1", true) { acts.push(Act::Grid(false)) }
+            if menu_item(ui, mark(grid && !columns), "Grid with pictures", "Ctrl 2", true) { acts.push(Act::Grid(true)) }
+            if menu_item(ui, mark(columns), "Columns", "Ctrl 3", true) { acts.push(Act::Columns) }
+            ui.separator();
+            if menu_item(ui, mark(self.split.is_some()), "Two folders", "Ctrl \\", true) { acts.push(Act::Split) }
+            if self.split.is_some() && menu_item(ui, ' ', "Select differences", "", true) { acts.push(Act::Compare) }
+            if menu_item(ui, mark(self.set.compact), "Small rows", "small rows", true) { acts.push(Act::Compact) }
+            if menu_item(ui, mark(self.set.preview), "Preview pane", "Space", true) { acts.push(Act::Preview) }
+            if menu_item(ui, mark(self.set.bars), "Size bars", "", true) { acts.push(Act::Bars) }
+            if menu_item(ui, mark(self.set.hidden), "Hidden files", "Ctrl H", true) { acts.push(Act::Hidden) }
+            if menu_item(ui, mark(self.set.dark), "Dark mode", "Ctrl D", true) { acts.push(Act::Dark) }
+            ui.separator();
+            if menu_item(ui, '\u{E765}', "Shortcuts…", "", true) { acts.push(Act::Shortcuts) }
+            if menu_item(ui, mark(self.default), "Open folders from Windows here", "", true) { acts.push(Act::Default) }
         });
         y += 8.0;
 
