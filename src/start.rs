@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -13,15 +14,28 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, HWND_MESSAGE, IsIconic, IsWindow,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, HWND_MESSAGE, IsIconic, IsWindow, MB_ICONWARNING, MB_SETFOREGROUND, MessageBoxW,
     RegisterClassW, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync,
     WM_COPYDATA, WNDCLASSW,
 };
 
 use crate::ops;
+
+/// Waits until another copy has ended, as only one can have the window.
+pub fn wait_for(process: u32) {
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, process);
+        if !handle.is_null() {
+            WaitForSingleObject(handle, 20_000);
+            CloseHandle(handle);
+        }
+    }
+}
 
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
@@ -130,7 +144,10 @@ pub fn listen(window: isize, show: impl Fn(Option<PathBuf>) + Send + Sync + 'sta
 
 /// Where Windows keeps, for this user only, what opens what.
 // shortcut: Win+E still opens Explorer, as Windows 11 26H2 no longer looks it up here; taking the key needs a program that is always running.
-const CLASSES: &str = r"Software\Classes";
+fn classes() -> &'static str {
+    // A copy for trying things out must not change what opens the user's folders.
+    if std::env::var_os("FILES_SETTINGS").is_some() { r"Software\Frosty Files test" } else { r"Software\Classes" }
+}
 const VERB: &str = "FrostyFiles";
 /// Holds what was set before us.
 const BEFORE: &str = "Before Frosty Files";
@@ -198,12 +215,15 @@ fn turn_off(classes: &str) -> io::Result<()> {
 
 /// The copy Windows starts. Not the one just built, as that one comes and goes.
 fn installed() -> Option<PathBuf> {
-    Some(ops::known_folder(&FOLDERID_LocalAppData)?.join("Frosty Files").join("Frosty Files.exe"))
+    match std::env::var_os("FILES_SETTINGS") {
+        Some(file) => Some(Path::new(&file).with_file_name("installed").join("Frosty Files.exe")),
+        None => Some(ops::known_folder(&FOLDERID_LocalAppData)?.join("Frosty Files").join("Frosty Files.exe")),
+    }
 }
 
 /// Whether Windows opens folders in this app.
 pub fn is_default() -> bool {
-    get(&format!(r"{CLASSES}\Directory\shell"), "").as_deref() == Some(VERB)
+    get(&format!(r"{}\Directory\shell", classes()), "").as_deref() == Some(VERB)
 }
 
 /// For when the app itself is broken: double-click it, and folders open in Explorer again.
@@ -225,9 +245,9 @@ pub fn set_default(on: bool) -> io::Result<()> {
         let to = installed().ok_or(io::ErrorKind::NotFound)?;
         install(&to)?;
         fs::write(to.with_file_name("Back to Explorer.reg"), RESCUE.replace('\n', "\r\n"))?;
-        turn_on(CLASSES, &to)?;
+        turn_on(classes(), &to)?;
     } else {
-        turn_off(CLASSES)?;
+        turn_off(classes())?;
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(())
@@ -241,8 +261,15 @@ fn install(to: &Path) -> io::Result<()> {
     if let Some(dir) = to.parent() {
         fs::create_dir_all(dir)?;
     }
+    place(&from, to)
+}
+
+/// Puts a program in place of another, also while that one runs.
+pub fn place(from: &Path, to: &Path) -> io::Result<()> {
     let new = to.with_extension("new");
-    fs::copy(&from, &new)?;
+    fs::copy(from, &new)?;
+    // The user already chose to run this program, so Windows need not ask at every folder.
+    let _ = fs::remove_file(format!("{}:Zone.Identifier", new.display()));
     // A running program can't be replaced, but it can be renamed.
     let old = to.with_extension("old");
     let _ = fs::remove_file(&old);
@@ -255,8 +282,52 @@ fn install(to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Has a second, tiny copy keep an eye on this one, as a crashed app can't help itself.
+pub fn be_watched(folder: Option<&Path>) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg("--watch").arg(std::process::id().to_string()).args(folder).spawn();
+    }
+}
+
+/// Whether a program that ended this way crashed. 101 is Rust's own; Windows' are errors of the
+/// highest kind. Closing, ending it in Task Manager and shutting down give others.
+fn crashed(code: u32) -> bool {
+    code == 101 || code >= 0xC000_0000
+}
+
+/// Waits for the app to end. After a crash, folders open in Explorer again.
+pub fn watch(process: u32, folder: Option<&OsStr>) {
+    let code = unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, process);
+        if handle.is_null() {
+            // Gone before we could look, so it didn't even open its window.
+            101
+        } else {
+            let mut code = 0;
+            WaitForSingleObject(handle, INFINITE);
+            GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            code
+        }
+    };
+    if !crashed(code) {
+        return;
+    }
+    let was = is_default();
+    if was {
+        let _ = set_default(false);
+    }
+    let _ = Command::new("explorer.exe").args(folder).spawn();
+    let text = if was { "FROSTY FILES stopped working, so folders open in File Explorer again.\n\nTo use FROSTY FILES for them again, start it, click the gear and choose \"Open folders from Windows here\"." } else { "FROSTY FILES stopped working. You can start it again." };
+    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("FROSTY FILES").as_ptr(), MB_ICONWARNING | MB_SETFOREGROUND) };
+}
+
 /// Brings the copy Windows starts up to date when a newer build is run.
 pub fn update() {
+    // What an update had to leave, as it was still running.
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = fs::remove_file(exe.with_extension("old"));
+    }
     let changed = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
     if std::env::var_os("FILES_SETTINGS").is_none()
         && is_default()
@@ -279,6 +350,18 @@ mod tests {
         is("D:\"", "D:\\");
         is("D:\" ", "D:\\");
         is("D:\\", "D:\\");
+    }
+
+    #[test]
+    fn tells_a_crash_from_a_normal_end() {
+        // Rust's panic, wrong memory, stack overflow, abort, a hang that Windows ended.
+        for code in [101, 0xC000_0005, 0xC000_00FD, 0xC000_0409, 0xCFFF_FFFF] {
+            assert!(crashed(code), "{code:x}");
+        }
+        // Closed, Task Manager, shutting down.
+        for code in [0, 1, 0x4001_0004] {
+            assert!(!crashed(code), "{code:x}");
+        }
     }
 
     /// In a corner of the registry that Windows doesn't look at.

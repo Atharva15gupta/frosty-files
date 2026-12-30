@@ -19,6 +19,7 @@ use crate::keys::{self, Changed};
 use crate::ops::{self, Entry, GroupBy, SortBy};
 use crate::search::{KINDS, Only};
 use crate::thumbs::Made;
+use crate::update::Update;
 use crate::{Act, App, HEADING, name_of};
 
 /// The colours for labels. Kept by their place, so new ones go at the end.
@@ -307,6 +308,27 @@ fn named(r: Response, label: &str) -> Response {
     r
 }
 
+/// News at the bottom of the side bar; a click does the next step, if there is one.
+fn sign(ui: &mut Ui, rect: Rect, title: &str, below: &str, step: Option<(char, Act)>, acts: &mut Vec<Act>) {
+    let blue = LABELS[4].1;
+    let r = ui.interact(rect, ui.scope_id().with(("sign", title)), if step.is_some() { Sense::click() } else { Sense::hover() });
+    let r = named(r, &format!("{title}. {below}"));
+    let h = glide(ui.ctx(), r.id.with("hover"), step.is_some() && (r.hovered() || r.has_focus()), 0.12);
+    ui.painter().rect_filled(rect, 10, blue.gamma_multiply(0.14 + 0.08 * h));
+    line(ui.painter(), rect.left_center() + vec2(12.0, -9.0), rect.width() - 56.0, title, text_font(), t().ink);
+    line(ui.painter(), rect.left_center() + vec2(12.0, 9.0), rect.width() - 56.0, below, FontId::proportional(12.0), t().soft);
+    let at = rect.right_center() - vec2(24.0, 0.0);
+    let Some((c, act)) = step else {
+        egui::Spinner::new().size(18.0).color(blue).paint_at(ui, Rect::from_center_size(at, Vec2::splat(18.0)));
+        return;
+    };
+    ui.painter().circle_filled(at, 14.0 + h, blue);
+    icon(ui.painter(), at, c, 13.0, Color32::WHITE);
+    if r.clicked() {
+        acts.push(act);
+    }
+}
+
 fn icon_button(ui: &mut Ui, rect: Rect, c: char, label: &str, enabled: bool) -> Response {
     turned_button(ui, rect, c, label, enabled, 0.0)
 }
@@ -509,7 +531,19 @@ impl App {
         let front = self.active;
         let mut next = front;
         self.title_bar(ui, full, acts);
-        self.sidebar(ui, Rect::from_min_max(full.min + vec2(0.0, NAME), pos2(full.left() + SIDEBAR, full.bottom())), acts);
+        let mut side = Rect::from_min_max(full.min + vec2(0.0, NAME), pos2(full.left() + SIDEBAR, full.bottom()));
+        let update = self.update.as_ref().map(|u| match u {
+            Update::Found(v) => (format!("Version {v} is out"), "Download", Some(('\u{E896}', Act::Update))),
+            Update::Getting(v) => (format!("Version {v}"), "Downloading…", None),
+            Update::Ready(v) => (format!("Version {v} is ready"), "Restart to update", Some(('\u{E72C}', Act::Update))),
+            Update::Failed(_) => ("Update failed".to_owned(), "Open the web page", Some(('\u{E774}', Act::Update))),
+        });
+        let new = self.took_over.then(|| ("Folders open here now".to_owned(), "Go back to Explorer", Some(('\u{E7A7}', Act::Default))));
+        for (title, below, step) in update.into_iter().chain(new) {
+            side.max.y -= 56.0;
+            sign(ui, Rect::from_min_size(pos2(side.left() + 10.0, side.bottom() - 2.0), vec2(SIDEBAR - 20.0, 48.0)), &title, below, step, acts);
+        }
+        self.sidebar(ui, side, acts);
         for (side, tab, rect) in sides {
             ui.painter().rect_filled(rect, 10, t().panel);
             (self.side, self.active, self.focused) = (side, tab, tab == front);

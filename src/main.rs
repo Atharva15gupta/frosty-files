@@ -12,6 +12,7 @@ mod shell;
 mod start;
 mod thumbs;
 mod ui;
+mod update;
 mod watch;
 
 
@@ -28,6 +29,7 @@ use fileop::Report;
 use ops::{Entry, GroupBy, SortBy};
 use search::Only;
 use dig::Dig;
+use update::Update;
 use settings::{Settings, View};
 use windows_sys::Win32::UI::Shell as sh;
 
@@ -375,6 +377,8 @@ pub enum Act {
     /// Count how big the selected folders are.
     Measure,
     RecycleBin,
+    /// The next step of an update: download, restart, or the web page if it failed.
+    Update,
     /// List the folders in this one, for the menu in the path bar.
     LookInside(PathBuf),
     Zip,
@@ -430,6 +434,9 @@ enum Msg {
     Failed(String),
     /// The app was started again, maybe for a folder.
     Show(Option<PathBuf>),
+    Update(Update),
+    /// On the first start: whether folders open here from now on.
+    TookOver(bool),
 }
 
 pub struct App {
@@ -456,6 +463,9 @@ pub struct App {
     counts: HashMap<PathBuf, usize>,
     side_scroll: f32,
     side_height: f32,
+    update: Option<Update>,
+    /// Folders open here since just now, which the user should know and can undo.
+    took_over: bool,
     /// Files cut here, shown faded while the clipboard is still at this version.
     cut: (Vec<PathBuf>, u32),
     /// What Ctrl+Z puts back, latest last: a word for it, and the moves it made.
@@ -553,6 +563,8 @@ impl App {
             counts: HashMap::new(),
             side_scroll: 0.0,
             side_height: 0.0,
+            update: None,
+            took_over: false,
             cut: (vec![], 0),
             undo: vec![],
             redo: vec![],
@@ -1322,6 +1334,8 @@ impl App {
                 }
                 Msg::Measured(path, size) => drop(self.sizes.insert(path, Some(size))),
                 Msg::Failed(e) => self.say(e),
+                Msg::Update(update) => self.update = Some(update),
+                Msg::TookOver(on) => (self.default, self.took_over) = (on, on),
                 Msg::Show(folder) => {
                     if let Some(folder) = folder {
                         match self.tabs.iter().position(|t| t.path == folder && !t.search) {
@@ -1552,6 +1566,7 @@ impl App {
             Act::Default => match start::set_default(!self.default) {
                 Ok(()) => {
                     self.default = !self.default;
+                    self.took_over = false;
                     self.say(if self.default { "Windows now opens folders here." } else { "Windows opens folders in Explorer again." }.into());
                 }
                 Err(e) => self.say(format!("Couldn't change what opens folders: {e}")),
@@ -1828,6 +1843,29 @@ impl App {
                     });
                 }
             }
+            Act::Update => match self.update.clone() {
+                Some(Update::Found(version)) => {
+                    self.update = Some(Update::Getting(version.clone()));
+                    let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        let step = if update::get(&version).is_ok() { Update::Ready } else { Update::Failed };
+                        let _ = tx.send(Msg::Update(step(version)));
+                        ctx.request_repaint();
+                    });
+                }
+                Some(Update::Ready(_)) => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = update::NEXT.set(exe);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Some(Update::Failed(_)) => {
+                    if let Err(e) = ops::open(Path::new(update::PAGE)) {
+                        self.say(e.to_string());
+                    }
+                }
+                Some(Update::Getting(_)) | None => {}
+            },
             Act::RecycleBin => {
                 if let Err(e) = ops::open(Path::new("shell:RecycleBinFolder")) {
                     self.say(e.to_string());
@@ -2127,21 +2165,34 @@ fn glass(dark: bool) -> window_vibrancy::Color {
     if dark { (24, 25, 30, 150) } else { (235, 240, 250, 120) }
 }
 
-fn main() -> eframe::Result {
+fn main() {
     let arg = std::env::args_os().nth(1);
     if arg.as_deref().is_some_and(|a| a == "--default") {
         let failed = start::set_default(std::env::args_os().nth(2).is_some_and(|a| a == "on")).is_err();
         std::process::exit(failed as i32);
     }
-    let start = arg.as_deref().and_then(start::folder);
+    if arg.as_deref().is_some_and(|a| a == "--watch") {
+        if let Some(app) = std::env::args().nth(2).and_then(|a| a.parse().ok()) {
+            start::watch(app, std::env::args_os().nth(3).as_deref());
+        }
+        return;
+    }
+    // Started by an older version that was just replaced.
+    let updated = arg.as_deref().is_some_and(|a| a == "--after");
+    if updated && let Some(old) = std::env::args().nth(2).and_then(|a| a.parse().ok()) {
+        start::wait_for(old);
+    }
+    let start = arg.as_deref().filter(|_| !updated).and_then(start::folder);
     start::update();
     if start::hand_over(start.as_deref()) {
-        return Ok(());
+        return;
     }
     // Windows starts us inside the folder to open, which would keep it from being deleted.
     let _ = std::env::set_current_dir(std::env::temp_dir());
+    start::be_watched(start.as_deref());
     std::thread::spawn(archive::clear_temp);
     let file = Settings::file();
+    let first_start = file.as_ref().is_some_and(|f| !f.exists());
     let set = file.as_ref().map(Settings::load).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2157,7 +2208,7 @@ fn main() -> eframe::Result {
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    eframe::run_native("Frosty Files", options, Box::new(|cc| {
+    let result = eframe::run_native("Frosty Files", options, Box::new(|cc| {
         let frosted = window_vibrancy::apply_acrylic(cc, Some(glass(set.dark))).is_ok();
         let mut app = App::with(&cc.egui_ctx, start, frosted, set);
         // Unlike the setting, so the first frame sets it up.
@@ -2165,8 +2216,31 @@ fn main() -> eframe::Result {
         ui::set_motion(&cc.egui_ctx, shell::animations_on());
         app.kept.0 = file;
         app.accept_files(cc);
+        let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
+        // Saved first, so that this happens only once, also if we crash.
+        let take_over = first_start && !app.default && app.kept.0.as_ref().is_some_and(|f| app.set.save(f).is_ok());
+        std::thread::spawn(move || {
+            if take_over {
+                let _ = tx.send(Msg::TookOver(start::set_default(true).is_ok()));
+                ctx.request_repaint();
+            }
+            loop {
+                if let Some(version) = update::check() {
+                    let _ = tx.send(Msg::Update(Update::Found(version)));
+                    return ctx.request_repaint();
+                }
+                std::thread::sleep(Duration::from_secs(6 * 60 * 60));
+            }
+        });
         Ok(Box::new(app))
-    }))
+    }));
+    if result.is_err() {
+        // No window, as with a broken graphics driver. Counts as a crash.
+        std::process::exit(101);
+    }
+    if let Some(exe) = update::NEXT.get() {
+        let _ = std::process::Command::new(exe).args(["--after", &std::process::id().to_string()]).spawn();
+    }
 }
 
 #[cfg(test)]

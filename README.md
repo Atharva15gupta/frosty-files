@@ -51,7 +51,9 @@ https://github.com/user-attachments/assets/41b8c6d9-67a9-4ae6-9c89-e0885f990d1a
 
 The program is not signed, so Windows may show "Windows protected your PC" the first time. If you trust it, click **More info**, then **Run anyway**. You can also build it yourself, as below.
 
-To have Windows open folders in it, click the gear and choose **Open folders from Windows here**. The same entry turns it off again.
+The first time it starts, it becomes the program that Windows opens folders with, in place of File Explorer. It says so at the bottom of the side bar, where one click undoes it. You can also change it later: click the gear and choose **Open folders from Windows here**. This is only for your own user account and needs no admin rights. For this, the program puts a copy of itself in `%LOCALAPPDATA%\Frosty Files`. Win+E and the taskbar button still open File Explorer.
+
+If the program ever crashes, folders open in File Explorer again by themselves.
 
 ## Shortcuts
 
@@ -72,6 +74,7 @@ To change most of them, click the gear and choose **Shortcuts…**.
 ## Good to know
 
 - It is only tested on Windows 11.
+- When it starts, and every six hours after that, it asks GitHub whether a newer version is out. If there is one, a sign at the bottom of the side bar lets you download it. Nothing is downloaded before you click.
 - The first search reads your drives, which can keep the computer busy for some seconds.
 - Archives are read-only. Unpack them to change something. Archives with a password do not open.
 - Labels follow files that you move or rename in this app, but not in other programs.
