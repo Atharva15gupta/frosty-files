@@ -235,6 +235,22 @@ fn icon(p: &Painter, center: Pos2, c: char, size: f32, color: Color32) {
     p.text(center, Align2::CENTER_CENTER, c, icon_font(size), color);
 }
 
+/// "FROSTY FILES BY ATHARVA" in letters of its own, which are in no font.
+fn name(ui: &Ui, at: Pos2) {
+    let id = Id::unique("name");
+    let picture = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let png = eframe::icon_data::from_png_bytes(include_bytes!("../docs/name.png")).expect("our own picture");
+        let image = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
+        let smooth = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+        let picture = ui.ctx().load_texture("name", image, smooth);
+        ui.data_mut(|d| d.insert_temp(id, picture.clone()));
+        picture
+    });
+    // Drawn 4 times as big as it is shown, for sharp screens.
+    let rect = Rect::from_min_size(at, picture.resolution_vec2() / 4.0);
+    ui.painter().image(picture.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), t().ink);
+}
+
 /// One line, vertically centred on `left`, ending in "…" when too long. Returns its width.
 fn line(p: &Painter, left: Pos2, width: f32, text: &str, font: FontId, color: Color32) -> f32 {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
@@ -538,8 +554,7 @@ impl App {
         } else if drag.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        let w = line(ui.painter(), bar.left_center() + vec2(20.0, 2.0), 120.0, "Frosty Files", bold(), t().ink);
-        line(ui.painter(), bar.left_center() + vec2(26.0 + w, 3.0), 80.0, "by Atharva", FontId::proportional(11.0), t().soft);
+        name(ui, bar.min + vec2(18.0, 5.0));
 
         let gear = Rect::from_center_size(pos2(full.left() + SIDEBAR - 26.0, bar.center().y + 2.0), Vec2::splat(28.0));
         let gear = icon_button(ui, gear, '\u{E713}', "Settings", true);

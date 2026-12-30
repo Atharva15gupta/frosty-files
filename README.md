@@ -1,14 +1,18 @@
-<img src="docs/icon.png" width="96" alt="">
-
-# Frosty Files
-
-**by Atharva**
+<p align="center">
+  <img src="docs/icon.png" width="96" alt="">
+</p>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img src="docs/logo-light.png" width="560" alt="FROSTY FILES BY ATHARVA">
+  </picture>
+</h1>
 
 A fast file manager for Windows, written in Rust. It has tabs, search on all drives, archives that open like folders, and previews. Free and open source.
 
 **[Download for Windows](https://github.com/Atharva15gupta/frosty-files/releases/latest)**
 
-https://github.com/user-attachments/assets/40fee7e9-d8ec-407b-8f6f-148f397da435
+https://github.com/user-attachments/assets/0e4de811-4a0b-4e6e-9331-12960270dced
 
 ![The file list with a code preview and colour labels](docs/list.png)
 

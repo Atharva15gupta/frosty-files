@@ -2145,7 +2145,7 @@ fn main() -> eframe::Result {
     let set = file.as_ref().map(Settings::load).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Frosty Files by Atharva")
+            .with_title("FROSTY FILES BY ATHARVA")
             .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../docs/icon.png")).expect("our own icon"))
             .with_inner_size(set.size)
             .with_min_inner_size([640.0, 400.0])

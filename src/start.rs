@@ -172,7 +172,7 @@ fn turn_on(classes: &str, exe: &Path) -> io::Result<()> {
         if let Some(before) = get(&shell, "").filter(|b| b != VERB) {
             set(&ours, BEFORE, &before)?;
         }
-        set(&ours, "", "Open in Frosty Files")?;
+        set(&ours, "", "Open in FROSTY FILES")?;
         set(&format!(r"{ours}\command"), "", &format!("\"{exe}\" \"%1\""))?;
         // Last, so that failing halfway changes nothing.
         set(&shell, "", VERB)?;
