@@ -158,14 +158,14 @@ impl Settings {
         if let Some(file) = std::env::var_os("FILES_SETTINGS") {
             return Some(file.into());
         }
-        Some(ops::known_folder(&FOLDERID_RoamingAppData)?.join("Rust Files").join("settings.txt"))
+        Some(ops::known_folder(&FOLDERID_RoamingAppData)?.join("Frosty Files").join("settings.txt"))
     }
 
     /// Where the list of a drive's files is kept between runs.
     pub fn list(root: &Path) -> Option<PathBuf> {
         let dir = match std::env::var_os("FILES_SETTINGS") {
             Some(file) => PathBuf::from(file).parent()?.to_owned(),
-            None => ops::known_folder(&FOLDERID_LocalAppData)?.join("Rust Files"),
+            None => ops::known_folder(&FOLDERID_LocalAppData)?.join("Frosty Files"),
         };
         let name: String = root.to_string_lossy().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
         Some(dir.join(format!("{name}.list")))

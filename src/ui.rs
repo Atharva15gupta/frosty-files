@@ -538,7 +538,8 @@ impl App {
         } else if drag.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
-        line(ui.painter(), bar.left_center() + vec2(20.0, 2.0), 120.0, "Files", bold(), t().ink);
+        let w = line(ui.painter(), bar.left_center() + vec2(20.0, 2.0), 120.0, "Frosty Files", bold(), t().ink);
+        line(ui.painter(), bar.left_center() + vec2(26.0 + w, 3.0), 80.0, "by Atharva", FontId::proportional(11.0), t().soft);
 
         let gear = Rect::from_center_size(pos2(full.left() + SIDEBAR - 26.0, bar.center().y + 2.0), Vec2::splat(28.0));
         let gear = icon_button(ui, gear, '\u{E713}', "Settings", true);

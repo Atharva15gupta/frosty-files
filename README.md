@@ -1,6 +1,14 @@
-# Frostfiles
+<img src="docs/icon.png" width="96" alt="">
 
-A fast file manager for Windows, written in Rust. It has tabs, search on all drives, archives that open like folders, and previews.
+# Frosty Files
+
+**by Atharva**
+
+A fast file manager for Windows, written in Rust. It has tabs, search on all drives, archives that open like folders, and previews. Free and open source.
+
+**[Download for Windows](https://github.com/Atharva15gupta/frosty-files/releases/latest)**
+
+https://github.com/user-attachments/assets/40fee7e9-d8ec-407b-8f6f-148f397da435
 
 ![The file list with a code preview and colour labels](docs/list.png)
 
@@ -26,7 +34,7 @@ A fast file manager for Windows, written in Rust. It has tabs, search on all dri
 
 | Columns | Inside a 7z file |
 |---|---|
-| ![Folders next to each other in columns](docs/columns.png) | ![A 7z file opened like a folder, with a Markdown preview](docs/archive.png) |
+| ![Folders next to each other in columns](docs/columns.png) | ![Photos inside a 7z file, opened like a folder](docs/archive.png) |
 
 | Grid | Map of what takes up space |
 |---|---|
@@ -34,15 +42,10 @@ A fast file manager for Windows, written in Rust. It has tabs, search on all dri
 
 ## Get it
 
-There is no ready-made download yet, so you build it yourself. You need Windows, [Rust](https://rustup.rs) and the C++ part of the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
+1. Download the zip from the [latest release](https://github.com/Atharva15gupta/frosty-files/releases/latest).
+2. Unpack it and start `Frosty Files.exe`. There is nothing to install.
 
-```powershell
-git clone https://github.com/Atharva15gupta/frostfiles
-cd frostfiles
-cargo run --release
-```
-
-The program is then at `target\release\file-manager.exe`. Its window is called "Files".
+The program is not signed, so Windows may show "Windows protected your PC" the first time. If you trust it, click **More info**, then **Run anyway**. You can also build it yourself, as below.
 
 To have Windows open folders in it, click the gear and choose **Open folders from Windows here**. The same entry turns it off again.
 
@@ -69,3 +72,19 @@ To change most of them, click the gear and choose **Shortcuts…**.
 - Archives are read-only. Unpack them to change something. Archives with a password do not open.
 - Labels follow files that you move or rename in this app, but not in other programs.
 - 7z, RAR and tar files need a Windows version that has its own reader for them.
+
+## Build it yourself
+
+You need Windows, [Rust](https://rustup.rs) and the C++ part of the [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
+
+```powershell
+git clone https://github.com/Atharva15gupta/frosty-files
+cd frosty-files
+cargo run --release
+```
+
+The program is then at `target\release\frosty-files.exe`.
+
+## Licence
+
+[MIT](LICENSE), © 2026 Atharva Gupta. You can use, change and share it, as long as the licence text stays with it.

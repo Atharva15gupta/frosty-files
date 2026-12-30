@@ -1,7 +1,11 @@
 [package]
-name = "file-manager"
+name = "frosty-files"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "A fast file manager for Windows"
+authors = ["Atharva"]
+repository = "https://github.com/Atharva15gupta/frosty-files"
 
 [dependencies]
 # glow starts faster and builds smaller than the default wgpu renderer.
@@ -51,6 +55,9 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_System_StationsAndDesktops"] }
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false }
 
 [profile.release]
 lto = "thin"

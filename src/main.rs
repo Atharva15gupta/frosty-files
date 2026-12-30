@@ -2145,7 +2145,8 @@ fn main() -> eframe::Result {
     let set = file.as_ref().map(Settings::load).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Files")
+            .with_title("Frosty Files by Atharva")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../docs/icon.png")).expect("our own icon"))
             .with_inner_size(set.size)
             .with_min_inner_size([640.0, 400.0])
             .with_decorations(false)
@@ -2156,7 +2157,7 @@ fn main() -> eframe::Result {
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    eframe::run_native("file-manager", options, Box::new(|cc| {
+    eframe::run_native("Frosty Files", options, Box::new(|cc| {
         let frosted = window_vibrancy::apply_acrylic(cc, Some(glass(set.dark))).is_ok();
         let mut app = App::with(&cc.egui_ctx, start, frosted, set);
         // Unlike the setting, so the first frame sets it up.

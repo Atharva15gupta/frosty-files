@@ -206,7 +206,7 @@ pub fn list(archive: &Path, folder: &Path) -> io::Result<Vec<ops::Entry>> {
 
 /// Where files from archives go to be opened or copied.
 fn temp() -> PathBuf {
-    std::env::temp_dir().join("Rust Files")
+    std::env::temp_dir().join("Frosty Files")
 }
 
 /// Clears what was put there more than a day ago.
@@ -529,6 +529,17 @@ mod tests {
         assert!(Command::new("C:\\Windows\\System32\\tar.exe").args(args).current_dir(dir).status().unwrap().success());
     }
 
+    /// A program that another test starts can hold on to our files until it ends.
+    fn clean_up(dir: &Path) {
+        for _ in 0..100 {
+            if fs::remove_dir_all(dir).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn opens_archives_like_folders() {
         let dir = std::env::temp_dir().join(format!("fm-look-in-{}", std::process::id()));
@@ -574,7 +585,7 @@ mod tests {
         // A folder that is only named like an archive is a folder.
         fs::create_dir(dir.join("odd.zip")).unwrap();
         assert!(split(&dir.join("odd.zip/x")).is_none() && split(&dir).is_none());
-        fs::remove_dir_all(&dir).unwrap();
+        clean_up(&dir);
     }
 
     #[test]
@@ -626,7 +637,7 @@ mod tests {
         assert!(unpack(&dir.join("bad.zip")).is_err() && !dir.join("bad").exists());
         assert!(pack(&[dir.join("gone.txt")], false).is_err() && !dir.join("gone.zip").exists());
         assert!(pack(&[dir.join("gone.txt")], true).is_err() && !dir.join("gone.7z").exists());
-        fs::remove_dir_all(&dir).unwrap();
+        clean_up(&dir);
     }
 
     #[test]
@@ -655,6 +666,6 @@ mod tests {
         let plain = pack(&[dir.join("top")], true).unwrap();
         let tar = std::process::Command::new(r"C:\Windows\System32\tar.exe").arg("-xOf").arg(&plain).arg("top/plain.txt").output().unwrap();
         assert!(tar.status.success() && tar.stdout == b"plain", "{tar:?}");
-        fs::remove_dir_all(dir).unwrap();
+        clean_up(&dir);
     }
 }

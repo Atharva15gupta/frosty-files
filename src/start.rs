@@ -41,7 +41,7 @@ pub fn folder(arg: &OsStr) -> Option<PathBuf> {
 fn name() -> Vec<u16> {
     let other = std::env::var("FILES_SETTINGS").unwrap_or_default().replace('\\', "/");
     let end: String = other.chars().rev().take(200).collect();
-    wide(format!("Rust Files inbox {end}"))
+    wide(format!("Frosty Files inbox {end}"))
 }
 
 /// Whether this is the first copy running. It holds that place until it ends.
@@ -131,9 +131,9 @@ pub fn listen(window: isize, show: impl Fn(Option<PathBuf>) + Send + Sync + 'sta
 /// Where Windows keeps, for this user only, what opens what.
 // shortcut: Win+E still opens Explorer, as Windows 11 26H2 no longer looks it up here; taking the key needs a program that is always running.
 const CLASSES: &str = r"Software\Classes";
-const VERB: &str = "RustFiles";
+const VERB: &str = "FrostyFiles";
 /// Holds what was set before us.
-const BEFORE: &str = "Before Rust Files";
+const BEFORE: &str = "Before Frosty Files";
 
 fn get(key: &str, value: &str) -> Option<String> {
     let mut text = [0u16; 2048];
@@ -172,7 +172,7 @@ fn turn_on(classes: &str, exe: &Path) -> io::Result<()> {
         if let Some(before) = get(&shell, "").filter(|b| b != VERB) {
             set(&ours, BEFORE, &before)?;
         }
-        set(&ours, "", "Open in Files")?;
+        set(&ours, "", "Open in Frosty Files")?;
         set(&format!(r"{ours}\command"), "", &format!("\"{exe}\" \"%1\""))?;
         // Last, so that failing halfway changes nothing.
         set(&shell, "", VERB)?;
@@ -198,7 +198,7 @@ fn turn_off(classes: &str) -> io::Result<()> {
 
 /// The copy Windows starts. Not the one just built, as that one comes and goes.
 fn installed() -> Option<PathBuf> {
-    Some(ops::known_folder(&FOLDERID_LocalAppData)?.join("Rust Files").join("Files.exe"))
+    Some(ops::known_folder(&FOLDERID_LocalAppData)?.join("Frosty Files").join("Frosty Files.exe"))
 }
 
 /// Whether Windows opens folders in this app.
@@ -212,12 +212,12 @@ const RESCUE: &str = r#"Windows Registry Editor Version 5.00
 [HKEY_CURRENT_USER\Software\Classes\Directory\shell]
 @=-
 
-[-HKEY_CURRENT_USER\Software\Classes\Directory\shell\RustFiles]
+[-HKEY_CURRENT_USER\Software\Classes\Directory\shell\FrostyFiles]
 
 [HKEY_CURRENT_USER\Software\Classes\Drive\shell]
 @=-
 
-[-HKEY_CURRENT_USER\Software\Classes\Drive\shell\RustFiles]
+[-HKEY_CURRENT_USER\Software\Classes\Drive\shell\FrostyFiles]
 "#;
 
 pub fn set_default(on: bool) -> io::Result<()> {
@@ -284,17 +284,17 @@ mod tests {
     /// In a corner of the registry that Windows doesn't look at.
     #[test]
     fn becomes_the_default_and_leaves_no_trace() {
-        let base = format!(r"Software\Rust Files test {}", std::process::id());
+        let base = format!(r"Software\Frosty Files test {}", std::process::id());
         let (dir, drive) = (format!(r"{base}\Directory\shell"), format!(r"{base}\Drive\shell"));
         // Another app was the default for folders and has an entry of its own there.
         set(&dir, "", "Other").unwrap();
         set(&format!(r"{dir}\Other\command"), "", "other.exe").unwrap();
         for _ in 0..2 {
             // Twice, as a second time must not take ourselves for what was there before.
-            turn_on(&base, Path::new(r"C:\x y\Files.exe")).unwrap();
+            turn_on(&base, Path::new(r"C:\x y\Frosty Files.exe")).unwrap();
         }
         assert_eq!(get(&dir, "").as_deref(), Some(VERB));
-        assert_eq!(get(&format!(r"{drive}\{VERB}\command"), "").as_deref(), Some("\"C:\\x y\\Files.exe\" \"%1\""));
+        assert_eq!(get(&format!(r"{drive}\{VERB}\command"), "").as_deref(), Some("\"C:\\x y\\Frosty Files.exe\" \"%1\""));
 
         turn_off(&base).unwrap();
         assert_eq!(get(&dir, "").as_deref(), Some("Other"));
@@ -304,7 +304,7 @@ mod tests {
         turn_off(&base).unwrap();
 
         // A default chosen after ours is left alone.
-        turn_on(&base, Path::new("Files.exe")).unwrap();
+        turn_on(&base, Path::new("Frosty Files.exe")).unwrap();
         set(&dir, "", "Third").unwrap();
         turn_off(&base).unwrap();
         assert_eq!(get(&dir, "").as_deref(), Some("Third"));

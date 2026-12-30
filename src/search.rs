@@ -388,7 +388,7 @@ impl Index {
     }
 }
 
-const MAGIC: &[u8] = b"Rust Files list 2\n";
+const MAGIC: &[u8] = b"Frosty Files list 2\n";
 
 /// Paths on any of these drives whose name contains every word, best match first, and
 /// how many matched in all. Without words, the biggest or the newest come first.
