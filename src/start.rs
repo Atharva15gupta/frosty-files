@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_COPYDATA, WNDCLASSW,
 };
 
-use crate::{ops, standin};
+use crate::{ops, pin, standin};
 
 /// Waits until another copy has ended, as only one can have the window.
 pub fn wait_for(process: u32) {
@@ -236,6 +236,7 @@ pub fn stand_in() -> io::Result<()> {
     let exe = installed().ok_or(io::ErrorKind::NotFound)?;
     set(&run_key(), "Frosty Files", &format!("\"{}\" --stand-in", exe.display()))?;
     Command::new(exe).arg("--stand-in").spawn()?;
+    pin::take();
     Ok(())
 }
 
@@ -272,6 +273,7 @@ pub fn set_default(on: bool) -> io::Result<()> {
         turn_off(classes())?;
         unset(&run_key(), "Frosty Files")?;
         standin::stop();
+        pin::give_back();
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(())

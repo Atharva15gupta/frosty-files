@@ -6,6 +6,7 @@ mod drag;
 mod fileop;
 mod keys;
 mod ops;
+mod pin;
 mod search;
 mod settings;
 mod shell;
