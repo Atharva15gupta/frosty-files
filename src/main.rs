@@ -9,6 +9,7 @@ mod ops;
 mod search;
 mod settings;
 mod shell;
+mod standin;
 mod start;
 mod thumbs;
 mod ui;
@@ -1337,10 +1338,15 @@ impl App {
                 Msg::Update(update) => self.update = Some(update),
                 Msg::TookOver(on) => (self.default, self.took_over) = (on, on),
                 Msg::Show(folder) => {
-                    if let Some(folder) = folder {
+                    if let Some(path) = folder {
+                        let file = path.is_file();
+                        let folder = if file { path.parent().unwrap_or(&path).to_owned() } else { path.clone() };
                         match self.tabs.iter().position(|t| t.path == folder && !t.search) {
                             Some(i) => self.act(ctx, Act::SelectTab(i)),
                             None => self.act(ctx, Act::NewTab(folder)),
+                        }
+                        if file {
+                            self.act(ctx, Act::Reveal(path));
                         }
                     }
                 }
@@ -2171,6 +2177,10 @@ fn main() {
         let failed = start::set_default(std::env::args_os().nth(2).is_some_and(|a| a == "on")).is_err();
         std::process::exit(failed as i32);
     }
+    if arg.as_deref().is_some_and(|a| a == "--stand-in") {
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+        return standin::run();
+    }
     if arg.as_deref().is_some_and(|a| a == "--watch") {
         if let Some(app) = std::env::args().nth(2).and_then(|a| a.parse().ok()) {
             start::watch(app, std::env::args_os().nth(3).as_deref());
@@ -2190,6 +2200,12 @@ fn main() {
     // Windows starts us inside the folder to open, which would keep it from being deleted.
     let _ = std::env::set_current_dir(std::env::temp_dir());
     start::be_watched(start.as_deref());
+    if start::is_default() {
+        let _ = start::stand_in();
+    }
+    // A file to show in its folder, not a folder.
+    let file_to_show = start.clone().filter(|s| s.is_file());
+    let start = if file_to_show.is_some() { start.and_then(|s| s.parent().map(Into::into)) } else { start };
     std::thread::spawn(archive::clear_temp);
     let file = Settings::file();
     let first_start = file.as_ref().is_some_and(|f| !f.exists());
@@ -2216,6 +2232,9 @@ fn main() {
         ui::set_motion(&cc.egui_ctx, shell::animations_on());
         app.kept.0 = file;
         app.accept_files(cc);
+        if file_to_show.is_some() {
+            let _ = app.tx.send(Msg::Show(file_to_show));
+        }
         let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
         // Saved first, so that this happens only once, also if we crash.
         let take_over = first_start && !app.default && app.kept.0.as_ref().is_some_and(|f| app.set.save(f).is_ok());

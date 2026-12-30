@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
 use windows_sys::Win32::UI::Shell::{FOLDERID_LocalAppData, SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetMessageW, HWND_MESSAGE, IsIconic, IsWindow, MB_ICONWARNING, MB_SETFOREGROUND, MessageBoxW,
@@ -25,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_COPYDATA, WNDCLASSW,
 };
 
-use crate::ops;
+use crate::{ops, standin};
 
 /// Waits until another copy has ended, as only one can have the window.
 pub fn wait_for(process: u32) {
@@ -38,7 +39,7 @@ pub fn wait_for(process: u32) {
     }
 }
 
-fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain([0]).collect()
 }
 
@@ -53,10 +54,10 @@ pub fn folder(arg: &OsStr) -> Option<PathBuf> {
 }
 
 /// Copies that use other settings, as for tests, are apps of their own.
-fn name() -> Vec<u16> {
+pub fn name(part: &str) -> Vec<u16> {
     let other = std::env::var("FILES_SETTINGS").unwrap_or_default().replace('\\', "/");
     let end: String = other.chars().rev().take(200).collect();
-    wide(format!("Frosty Files inbox {end}"))
+    wide(format!("Frosty Files {part} {end}"))
 }
 
 /// Whether this is the first copy running. It holds that place until it ends.
@@ -73,7 +74,7 @@ fn first(name: &[u16]) -> bool {
 
 /// Has the window that is already open show `folder`. False if this copy has to open one.
 pub fn hand_over(folder: Option<&Path>) -> bool {
-    let name = name();
+    let name = name("inbox");
     // The other copy may still be starting, or be on its way out.
     for _ in 0..40 {
         if first(&name) {
@@ -101,6 +102,10 @@ fn send(inbox: HWND, folder: Option<&Path>) -> bool {
         if IsIconic(window as HWND) != 0 {
             ShowWindowAsync(window as HWND, SW_RESTORE);
         }
+        // The stand-in starts us too, and then Explorer is in front. An input counts as the user
+        // being here, even one that moves the mouse by nothing.
+        let nothing = INPUT { r#type: INPUT_MOUSE, ..std::mem::zeroed() };
+        SendInput(1, &nothing, size_of::<INPUT>() as i32);
         SetForegroundWindow(window as HWND);
     }
     true
@@ -132,7 +137,7 @@ pub fn listen(window: isize, show: impl Fn(Option<PathBuf>) + Send + Sync + 'sta
     }
     // On a thread of its own, so it answers while the window is busy.
     std::thread::spawn(|| unsafe {
-        let name = name();
+        let name = name("inbox");
         let class = WNDCLASSW { lpfnWndProc: Some(receive), lpszClassName: name.as_ptr(), ..std::mem::zeroed() };
         RegisterClassW(&class);
         CreateWindowExW(0, name.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), null_mut(), null());
@@ -144,7 +149,6 @@ pub fn listen(window: isize, show: impl Fn(Option<PathBuf>) + Send + Sync + 'sta
 }
 
 /// Where Windows keeps, for this user only, what opens what.
-// shortcut: Win+E still opens Explorer, as Windows 11 26H2 no longer looks it up here; taking the key needs a program that is always running.
 fn classes() -> &'static str {
     // A copy for trying things out must not change what opens the user's folders.
     if std::env::var_os("FILES_SETTINGS").is_some() { r"Software\Frosty Files test" } else { r"Software\Classes" }
@@ -215,7 +219,7 @@ fn turn_off(classes: &str) -> io::Result<()> {
 }
 
 /// The copy Windows starts. Not the one just built, as that one comes and goes.
-fn installed() -> Option<PathBuf> {
+pub fn installed() -> Option<PathBuf> {
     match std::env::var_os("FILES_SETTINGS") {
         Some(file) => Some(Path::new(&file).with_file_name("installed").join("Frosty Files.exe")),
         None => Some(ops::known_folder(&FOLDERID_LocalAppData)?.join("Frosty Files").join("Frosty Files.exe")),
@@ -225,6 +229,19 @@ fn installed() -> Option<PathBuf> {
 /// Whether Windows opens folders in this app.
 pub fn is_default() -> bool {
     get(&format!(r"{}\Directory\shell", classes()), "").as_deref() == Some(VERB)
+}
+
+/// Starts the copy that takes over Explorer's own windows, now and whenever the user signs in.
+pub fn stand_in() -> io::Result<()> {
+    let exe = installed().ok_or(io::ErrorKind::NotFound)?;
+    set(&run_key(), "Frosty Files", &format!("\"{}\" --stand-in", exe.display()))?;
+    Command::new(exe).arg("--stand-in").spawn()?;
+    Ok(())
+}
+
+/// What Windows starts when the user signs in.
+fn run_key() -> String {
+    if std::env::var_os("FILES_SETTINGS").is_some() { format!(r"{}\Run", classes()) } else { r"Software\Microsoft\Windows\CurrentVersion\Run".into() }
 }
 
 /// For when the app itself is broken: double-click it, and folders open in Explorer again.
@@ -239,6 +256,9 @@ const RESCUE: &str = r#"Windows Registry Editor Version 5.00
 @=-
 
 [-HKEY_CURRENT_USER\Software\Classes\Drive\shell\FrostyFiles]
+
+[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run]
+"Frosty Files"=-
 "#;
 
 pub fn set_default(on: bool) -> io::Result<()> {
@@ -247,8 +267,11 @@ pub fn set_default(on: bool) -> io::Result<()> {
         install(&to)?;
         fs::write(to.with_file_name("Back to Explorer.reg"), RESCUE.replace('\n', "\r\n"))?;
         turn_on(classes(), &to)?;
+        stand_in()?;
     } else {
         turn_off(classes())?;
+        unset(&run_key(), "Frosty Files")?;
+        standin::stop();
     }
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(())
@@ -265,6 +288,11 @@ fn install(to: &Path) -> io::Result<()> {
     place(&from, to)
 }
 
+/// The names a replaced program can get.
+fn olds(exe: &Path) -> impl Iterator<Item = PathBuf> {
+    (0..5).map(move |n| exe.with_extension(if n == 0 { "old".to_owned() } else { format!("old{n}") }))
+}
+
 /// Puts a program in place of another, also while that one runs.
 pub fn place(from: &Path, to: &Path) -> io::Result<()> {
     let new = to.with_extension("new");
@@ -272,8 +300,8 @@ pub fn place(from: &Path, to: &Path) -> io::Result<()> {
     // The user already chose to run this program, so Windows need not ask at every folder.
     let _ = fs::remove_file(format!("{}:Zone.Identifier", new.display()));
     // A running program can't be replaced, but it can be renamed.
-    let old = to.with_extension("old");
-    let _ = fs::remove_file(&old);
+    // The one before that may be running too, so there can be a few.
+    let old = olds(to).find(|o| fs::remove_file(o).is_ok() || !o.exists()).ok_or(io::ErrorKind::ResourceBusy)?;
     let _ = fs::rename(to, &old);
     if let Err(e) = fs::rename(&new, to) {
         let _ = fs::rename(&old, to);
@@ -344,7 +372,7 @@ fn version(exe: &Path) -> Option<u64> {
 pub fn update() {
     // What an update had to leave, as it was still running.
     if let Ok(exe) = std::env::current_exe() {
-        let _ = fs::remove_file(exe.with_extension("old"));
+        olds(&exe).for_each(|o| drop(fs::remove_file(o)));
     }
     // By version first: an old download that was just unpacked has a new date.
     let age = |p: &Path| (version(p), fs::metadata(p).and_then(|m| m.modified()).ok());

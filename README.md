@@ -51,7 +51,7 @@ https://github.com/user-attachments/assets/41b8c6d9-67a9-4ae6-9c89-e0885f990d1a
 
 The program is not signed, so Windows may show "Windows protected your PC" the first time. If you trust it, click **More info**, then **Run anyway**. You can also build it yourself, as below.
 
-The first time it starts, it becomes the program that Windows opens folders with, in place of File Explorer. It says so at the bottom of the side bar, where one click undoes it. You can also change it later: click the gear and choose **Open folders from Windows here**. This is only for your own user account and needs no admin rights. For this, the program puts a copy of itself in `%LOCALAPPDATA%\Frosty Files`. Win+E and the taskbar button still open File Explorer.
+The first time it starts, it becomes the program that Windows opens folders with, in place of File Explorer. It says so at the bottom of the side bar, where one click undoes it. You can also change it later: click the gear and choose **Open folders from Windows here**. This is only for your own user account and needs no admin rights. For this, the program puts a copy of itself in `%LOCALAPPDATA%\Frosty Files`. Win+E, the taskbar button and "show in folder" in other programs come here too: a small helper runs from when you sign in, closes the File Explorer window and opens the same folder here. Hold Shift to get File Explorer itself. The Recycle Bin, the Control Panel and phones always open in File Explorer when Windows opens them.
 
 If the program ever crashes, folders open in File Explorer again by themselves.
 
