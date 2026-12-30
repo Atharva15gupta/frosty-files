@@ -12,7 +12,7 @@ A fast file manager for Windows, written in Rust. It has tabs, search on all dri
 
 **[Download for Windows](https://github.com/Atharva15gupta/frosty-files/releases/latest)**
 
-https://github.com/user-attachments/assets/0e4de811-4a0b-4e6e-9331-12960270dced
+https://github.com/user-attachments/assets/41b8c6d9-67a9-4ae6-9c89-e0885f990d1a
 
 ![The file list with a code preview and colour labels](docs/list.png)
 
