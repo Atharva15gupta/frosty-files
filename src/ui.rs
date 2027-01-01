@@ -675,7 +675,7 @@ impl App {
         }
         let front = self.active;
         let mut next = front;
-        self.title_bar(ui, full, acts);
+        let front_tab = self.title_bar(ui, full, acts);
         let mut side = Rect::from_min_max(full.min + vec2(EDGE, NAME), pos2(full.left() + SIDEBAR - EDGE, full.bottom() - EDGE - 4.0));
         let update = self.update.as_ref().map(|u| match u {
             Update::Found(v) => (format!("Version {v} is out"), "Download", Some(('\u{E896}', Act::Update))),
@@ -690,16 +690,23 @@ impl App {
         }
         self.sidebar(ui, side, acts);
         for (side, tab, rect) in sides {
+            let mut corners = CornerRadius::same(ROUND as u8);
             if !self.set.glass {
                 // The foot of the first tab needs more of the edge to stand on.
                 let first = follow(ui.ctx(), Id::unique("front tab"), self.active as f32, 0.26).min(1.0);
                 let nw = if rect.left() == panel.left() { EDGE + (ROUND - EDGE) * first } else { ROUND };
-                ui.painter().rect_filled(rect, CornerRadius { nw: nw as u8, ..CornerRadius::same(ROUND as u8) }, t().panel);
+                corners.nw = nw as u8;
+                ui.painter().rect_filled(rect, corners, t().panel);
             }
             (self.side, self.active, self.focused) = (side, tab, tab == front);
             if other.is_some() {
                 let on = glide(ui.ctx(), self.own("in use"), self.focused, 0.14);
-                ui.painter().rect_stroke(rect, ROUND, Stroke::new(1.5, Color32::from_rgb(110, 152, 214).gamma_multiply(on)), egui::StrokeKind::Inside);
+                ui.painter().rect_stroke(rect, corners, Stroke::new(1.5, Color32::from_rgb(110, 152, 214).gamma_multiply(on)), egui::StrokeKind::Inside);
+                if !self.set.glass {
+                    // The open tab flows into the panel, so the line stops where it stands.
+                    let gap = Rect::from_x_y_ranges(front_tab.expand2(vec2(EDGE, 0.0)).x_range(), rect.top()..=rect.top() + 2.0);
+                    ui.painter().rect_filled(gap.intersect(rect), 0, t().panel);
+                }
             }
             let before = acts.len();
             ui.scope_builder(UiBuilder::new().id_salt(("side", side)).max_rect(rect.shrink2(vec2(INSET, 0.0))), |ui| {
@@ -732,7 +739,8 @@ impl App {
         Id::unique((what, self.side))
     }
 
-    fn title_bar(&mut self, ui: &mut Ui, full: Rect, acts: &mut Vec<Act>) {
+    /// Gives back where the open tab is.
+    fn title_bar(&mut self, ui: &mut Ui, full: Rect, acts: &mut Vec<Act>) -> Rect {
         let bar = Rect::from_min_size(full.min, vec2(full.width(), TITLE));
         let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         // Registered first so tabs and buttons on top of it win the click.
@@ -834,6 +842,7 @@ impl App {
         if icon_button(ui, Rect::from_center_size(plus, Vec2::splat(26.0)), '\u{E710}', &with_keys(ui.ctx(), "New tab", "Ctrl T"), true).clicked() {
             acts.push(Act::NewTab(self.tabs[self.active].path.clone()));
         }
+        front
     }
 
     fn sidebar(&mut self, ui: &mut Ui, area: Rect, acts: &mut Vec<Act>) {

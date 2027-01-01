@@ -12,9 +12,25 @@ A fast file manager for Windows, written in Rust. It has tabs, search on all dri
 
 **[Download for Windows](https://github.com/Atharva15gupta/frosty-files/releases/latest)**
 
-https://github.com/user-attachments/assets/41b8c6d9-67a9-4ae6-9c89-e0885f990d1a
+https://github.com/user-attachments/assets/8ef72962-dc65-4a14-ae42-f0b34b5d1c23
 
 ![The file list with a code preview and colour labels](docs/list.png)
+
+## How fast is it?
+
+| | Frosty Files | File Explorer |
+|---|---|---|
+| Open a folder window, until the files show | **0.6 s** | about 1.2 s |
+| Search by name | **0.01 s**, 3 drives with 2 million names | over 43 s, drive C only |
+| Memory | about 300 MB | about 90 MB more for its first window |
+
+- **Made in Rust.** About 11,400 lines of it, with no browser inside.
+- **Small.** One 10 MB program in a 4.6 MB download.
+- **Quick to read.** A folder with 98 items is read in under 1 ms.
+
+It uses more memory than File Explorer, because it keeps the name of every file ready for search. To build that list it reads your drives once, which took about 9 seconds here. Explorer showed its first match within a second, but added its last ones only after 43 seconds.
+
+<sub>Measured on one laptop (Core i7-12650H, 16 GB, Windows 11) with version 0.1.9. Folder windows: the middle of 7 runs each, with the time of the measuring itself taken off for Explorer. Explorer's search was run once. Your numbers will differ.</sub>
 
 ## What it does
 
