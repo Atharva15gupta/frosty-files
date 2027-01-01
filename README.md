@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" width="96" alt="">
+  <img src="docs/logo.webp" width="200" alt="">
 </p>
 <h1 align="center">
   <picture>
@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/41b8c6d9-67a9-4ae6-9c89-e0885f990d1a
 - See what takes up space, as a list or as a map.
 
 **Look at things**
-- List, grid with pictures, or columns. Light or dark.
+- List, grid with pictures, or columns. Four themes: light, dark, glass light and glass dark.
 - Two folders side by side, with copy, move and compare between them.
 - Previews of pictures, code, Markdown and the first page of a PDF.
 - Colour labels and notes on files.
@@ -53,7 +53,7 @@ The program is not signed, so Windows may show "Windows protected your PC" the f
 
 The first time it starts, it becomes the program that Windows opens folders with, in place of File Explorer. It says so at the bottom of the side bar, where one click undoes it. You can also change it later: click the gear and choose **Open folders from Windows here**. This is only for your own user account and needs no admin rights. For this, the program puts a copy of itself in `%LOCALAPPDATA%\Frosty Files`. Win+E, the taskbar button and "show in folder" in other programs come here too: a small helper runs from when you sign in, closes the File Explorer window and opens the same folder here. Hold Shift to get File Explorer itself. The yellow folder on the Windows taskbar becomes FROSTY FILES too, though it still says "File Explorer" when you point at it. If you use another bar in place of the Windows taskbar, change its icons there. Going back to File Explorer brings the yellow folder back. The Recycle Bin, the Control Panel and phones always open in File Explorer when Windows opens them.
 
-**Quit to File Explorer**, the last item under the gear, closes the program and undoes all of this. Closing the window with the X changes nothing. If the program ever crashes, folders open in File Explorer again by themselves.
+**Quit to File Explorer**, the last item under the gear, closes the program, undoes all of this and opens your folder in File Explorer. Closing the window with the X changes nothing. If the program ever crashes, folders open in File Explorer again by themselves.
 
 ## Shortcuts
 

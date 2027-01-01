@@ -4,6 +4,7 @@ mod archive;
 mod dig;
 mod drag;
 mod fileop;
+mod glass;
 mod keys;
 mod ops;
 mod pin;
@@ -376,6 +377,8 @@ pub enum Act {
     Shortcuts,
     Preview,
     Dark,
+    /// All glass, and dark.
+    Theme(bool, bool),
     /// Pin a folder to the sidebar, or take it off.
     Pin(PathBuf),
     /// Count how big the selected folders are.
@@ -456,7 +459,7 @@ pub struct App {
     /// Where `set` is kept, and what is in there now. No file in tests.
     kept: (Option<PathBuf>, Settings),
     /// Dark or light as the frosted glass last got it.
-    glass_dark: bool,
+    glass_dark: Option<bool>,
     thumbs: thumbs::Thumbs,
     /// Counted folder sizes; None while counting.
     sizes: HashMap<PathBuf, Option<u64>>,
@@ -525,7 +528,7 @@ impl App {
     /// Opens `start`, or else the tabs from last time.
     fn with(ctx: &egui::Context, start: Option<PathBuf>, frosted: bool, set: Settings) -> Self {
         ui::setup(ctx);
-        ui::set_dark(ctx, set.dark as u8 as f32);
+        ui::set_theme(ctx, set.glass, set.dark as u8 as f32);
         ui::set_motion(ctx, false);
         let places: Vec<_> = [
             ("Home", '\u{E80F}', &sh::FOLDERID_Profile),
@@ -559,7 +562,7 @@ impl App {
             next_id: 0,
             kept: (None, set.clone()),
             set,
-            glass_dark: false,
+            glass_dark: None,
             thumbs: Default::default(),
             sizes: HashMap::new(),
             space: HashMap::new(),
@@ -663,7 +666,7 @@ impl App {
             scroll: 0.0,
             columns: 1,
             entered: 0,
-            from: egui::vec2(0.0, 10.0),
+            from: egui::vec2(90.0, 0.0),
             load: 0,
             loading: false,
             took: Duration::ZERO,
@@ -1001,11 +1004,11 @@ impl App {
         let tab = &mut self.tabs[self.active];
         let old = std::mem::replace(&mut tab.path, path);
         tab.from = if tab.path.starts_with(&old) {
-            egui::vec2(28.0, 0.0)
+            egui::vec2(90.0, 0.0)
         } else if old.starts_with(&tab.path) {
-            egui::vec2(-28.0, 0.0)
+            egui::vec2(-90.0, 0.0)
         } else {
-            egui::vec2(0.0, 10.0)
+            egui::vec2(0.0, 40.0)
         };
         tab.entries.clear();
         tab.measured = false;
@@ -1581,7 +1584,12 @@ impl App {
                 Err(e) => self.say(format!("Couldn't change what opens folders: {e}")),
             },
             Act::Quit => match if start::is_default() { start::set_default(false) } else { Ok(()) } {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(()) => {
+                    // In the same folder, or it looks as if nothing came in our place.
+                    let folder = Some(tab.path.as_path()).filter(|p| p.is_dir());
+                    let _ = std::process::Command::new("explorer.exe").args(folder).spawn();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Err(e) => self.say(format!("Couldn't bring File Explorer back: {e}")),
             },
             Act::Bars => {
@@ -1626,7 +1634,7 @@ impl App {
             Act::SelectTab(i) => {
                 let i = i.min(self.tabs.len() - 1);
                 if self.other() != Some(i) {
-                    self.tabs[i].from = egui::vec2(if i < self.active { -28.0 } else { 28.0 }, 0.0);
+                    self.tabs[i].from = egui::vec2(if i < self.active { -90.0 } else { 90.0 }, 0.0);
                 }
                 self.front(i);
             }
@@ -1826,6 +1834,7 @@ impl App {
             Act::Shortcuts => self.shortcuts = Some((None, String::new())),
             Act::Preview => self.set.preview = !self.set.preview,
             Act::Dark => self.set.dark = !self.set.dark,
+            Act::Theme(glass, dark) => (self.set.glass, self.set.dark) = (glass, dark),
             Act::LookInside(path) => {
                 self.inside = (path.clone(), None);
                 let (tx, ctx, hidden) = (self.tx.clone(), ctx.clone(), self.set.hidden);
@@ -2099,9 +2108,9 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        if self.frosted && self.glass_dark != self.set.dark {
-            self.glass_dark = self.set.dark;
-            let _ = window_vibrancy::apply_acrylic(&*frame, Some(glass(self.set.dark)));
+        if self.frosted && self.glass_dark != Some(self.set.dark) {
+            self.glass_dark = Some(self.set.dark);
+            frost(&*frame, self.hwnd, self.set.dark);
             // Windows 11 ignores the tint and goes by the window's theme, else its own.
             shell::set_dark(self.hwnd, self.set.dark);
         }
@@ -2173,9 +2182,15 @@ impl App {
     }
 }
 
-/// The tint of the frosted glass.
-fn glass(dark: bool) -> window_vibrancy::Color {
-    if dark { (24, 25, 30, 150) } else { (235, 240, 250, 120) }
+/// Puts frosted glass behind the window.
+fn frost(window: impl raw_window_handle::HasWindowHandle, hwnd: isize, dark: bool) -> bool {
+    let tint = if dark { (16, 20, 30, 40) } else { (255, 255, 255, 22) };
+    // With "Transparency effects" off, Windows 11's own gives a fitting plain colour.
+    if hwnd != 0 && shell::transparency_on() && shell::glass(hwnd, tint) {
+        let _ = window_vibrancy::clear_acrylic(window);
+        return true;
+    }
+    window_vibrancy::apply_acrylic(window, Some(tint)).is_ok()
 }
 
 fn main() {
@@ -2232,13 +2247,14 @@ fn main() {
         ..Default::default()
     };
     let result = eframe::run_native("Frosty Files", options, Box::new(|cc| {
-        let frosted = window_vibrancy::apply_acrylic(cc, Some(glass(set.dark))).is_ok();
+        let frosted = frost(cc, 0, set.dark);
         let mut app = App::with(&cc.egui_ctx, start, frosted, set);
-        // Unlike the setting, so the first frame sets it up.
-        app.glass_dark = !app.set.dark;
         ui::set_motion(&cc.egui_ctx, shell::animations_on());
         app.kept.0 = file;
         app.accept_files(cc);
+        if frosted && shell::transparency_on() {
+            let _ = glass::lay(app.hwnd);
+        }
         if file_to_show.is_some() {
             let _ = app.tx.send(Msg::Show(file_to_show));
         }
@@ -3123,6 +3139,63 @@ mod tests {
         }
         assert_eq!(s.picked(), ["sub"]);
         drop(s);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn themes_and_side_pill() {
+        let (mut s, dir) = Sim::new("themes");
+        let ctx = s.ctx.clone();
+        ui::set_motion(&ctx, true);
+        s.app.set.pins = vec![dir.clone()];
+        let drive = s.app.drives[0].clone();
+        let top = || ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("side pill").with("top"))).unwrap();
+        for theme in [(false, false), (false, true), (true, false), (true, true)] {
+            s.app.act(&ctx, Act::Theme(theme.0, theme.1));
+            s.settle();
+            assert_eq!((s.app.set.glass, s.app.set.dark), theme);
+            s.app.act(&ctx, Act::Go(dir.clone()));
+            s.settle();
+            s.settle();
+            let from = top();
+            s.app.act(&ctx, Act::Go(drive.clone()));
+            for _ in 0..6 {
+                s.frame(Modifiers::NONE, vec![]);
+            }
+            let on_the_way = top();
+            s.settle();
+            s.settle();
+            let to = top();
+            assert!(from != to && (on_the_way - from) / (to - from) > 0.0 && (on_the_way - from) / (to - from) < 1.0, "{theme:?} {from} {on_the_way} {to}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_turns() {
+        let (mut s, dir) = Sim::new("page");
+        let ctx = s.ctx.clone();
+        ui::set_motion(&ctx, true);
+        s.settle();
+        let shows = |s: &mut Sim, name: &str| {
+            s.time += 0.02;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0))), time: Some(s.time), ..Default::default() };
+            let app = &mut s.app;
+            let mut out = ctx.run_ui(input, |ui| app.update(ui));
+            out.textures_delta.clear();
+            out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == name))
+        };
+        assert!(shows(&mut s, "a.txt"));
+        s.app.act(&ctx, Act::Go(dir.join("sub")));
+        for _ in 0..200 {
+            assert!(shows(&mut s, "a.txt"));
+            if !s.app.tabs[0].loading { break }
+            s.time -= 0.02;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(shows(&mut s, "a.txt"));
+        s.settle();
+        assert!(!shows(&mut s, "a.txt"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

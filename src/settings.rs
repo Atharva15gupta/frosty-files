@@ -26,6 +26,8 @@ pub struct Settings {
     pub preview: bool,
     pub compact: bool,
     pub dark: bool,
+    /// See-through all over, not only behind the side bar.
+    pub glass: bool,
     /// Search every drive rather than only the one shown.
     pub all_drives: bool,
     /// Show in every list how much each folder and file takes.
@@ -51,7 +53,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let view = View { sort: SortBy::Name, descending: false, grid: false, group: GroupBy::Nothing };
-        Settings { view, views: vec![], hidden: false, preview: false, compact: false, dark: false, all_drives: true, bars: true, size: [1100.0, 700.0], pins: vec![], open: vec![], tabs: vec![], active: 0, split: None, map: false, columns: false, keys: BTreeMap::new(), labels: BTreeMap::new() }
+        Settings { view, views: vec![], hidden: false, preview: false, compact: false, dark: false, glass: true, all_drives: true, bars: true, size: [1100.0, 700.0], pins: vec![], open: vec![], tabs: vec![], active: 0, split: None, map: false, columns: false, keys: BTreeMap::new(), labels: BTreeMap::new() }
     }
 }
 
@@ -83,8 +85,8 @@ impl Settings {
 
     fn write(&self) -> String {
         let mut out = format!(
-            "sort={}\ndescending={}\ngrid={}\ngroup={}\nhidden={}\npreview={}\ncompact={}\ndark={}\nall_drives={}\nbars={}\nmap={}\ncolumns={}\nwidth={}\nheight={}\nactive={}\n",
-            word(&SORTS, &self.view.sort), self.view.descending, self.view.grid, word(&GROUPS, &self.view.group), self.hidden, self.preview, self.compact, self.dark, self.all_drives, self.bars, self.map, self.columns, self.size[0], self.size[1], self.active
+            "sort={}\ndescending={}\ngrid={}\ngroup={}\nhidden={}\npreview={}\ncompact={}\ndark={}\nglass={}\nall_drives={}\nbars={}\nmap={}\ncolumns={}\nwidth={}\nheight={}\nactive={}\n",
+            word(&SORTS, &self.view.sort), self.view.descending, self.view.grid, word(&GROUPS, &self.view.group), self.hidden, self.preview, self.compact, self.dark, self.glass, self.all_drives, self.bars, self.map, self.columns, self.size[0], self.size[1], self.active
         );
         for (name, paths) in [("pin", &self.pins), ("open", &self.open), ("tab", &self.tabs)] {
             paths.iter().for_each(|p| out += &format!("{name}={}\n", p.display()));
@@ -120,6 +122,7 @@ impl Settings {
                 "preview" => s.preview = on,
                 "compact" => s.compact = on,
                 "dark" => s.dark = on,
+                "glass" => s.glass = on,
                 "bars" => s.bars = on,
                 "map" => s.map = on,
                 "columns" => s.columns = on,
@@ -196,7 +199,7 @@ mod tests {
         assert_eq!(Settings::load(&file), Settings::default());
         let view = View { sort: SortBy::Size, descending: true, grid: false, group: GroupBy::Date };
         let views = vec![(r"C:\a, b=c".into(), View { group: GroupBy::Kind, ..view })];
-        let s = Settings { view, views, compact: true, open: vec!["C:\\".into()], dark: true, all_drives: false, bars: false, size: [800.0, 512.5], pins: vec![r"C:\a=b\文".into()], tabs: vec!["C:\\".into(), r"D:\x".into()], active: 1, split: Some([1, 0]), map: true, columns: true, keys: [("Ctrl \\".into(), "Ctrl =".into()), ("F2".into(), String::new())].into(), labels: [(r"D:\x=1,2".into(), (3, "a | note, =".into()))].into(), ..Default::default() };
+        let s = Settings { view, views, compact: true, open: vec!["C:\\".into()], dark: true, glass: false, all_drives: false, bars: false, size: [800.0, 512.5], pins: vec![r"C:\a=b\文".into()], tabs: vec!["C:\\".into(), r"D:\x".into()], active: 1, split: Some([1, 0]), map: true, columns: true, keys: [("Ctrl \\".into(), "Ctrl =".into()), ("F2".into(), String::new())].into(), labels: [(r"D:\x=1,2".into(), (3, "a | note, =".into()))].into(), ..Default::default() };
         s.save(&file).unwrap();
         s.save(&file).unwrap();
         assert_eq!(Settings::load(&file), s);

@@ -4,7 +4,9 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::{
     BHID_DataObject, BHID_SFUIObject, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, DefSubclassProc, IContextMenu,
     IContextMenu2, IContextMenu3, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO, RemoveWindowSubclass,
@@ -35,6 +37,42 @@ pub fn open_with(path: &Path) -> Result<()> {
 pub fn set_dark(hwnd: isize, dark: bool) {
     let dark = windows_sys::core::BOOL::from(dark);
     unsafe { DwmSetWindowAttribute(hwnd as _, DWMWA_USE_IMMERSIVE_DARK_MODE as _, (&raw const dark).cast(), 4) };
+}
+
+/// The "Transparency effects" switch in Windows' settings.
+pub fn transparency_on() -> bool {
+    let (mut on, mut size) = (1u32, 4u32);
+    let (key, name) = (windows::core::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), windows::core::w!("EnableTransparency"));
+    let _ = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, Some((&raw mut on).cast()), Some(&mut size)) };
+    on != 0
+}
+
+/// Frosted glass with a tint of our own. Windows 11 has a newer one, but that is nearly all grey.
+/// Not in Microsoft's documents, though many programs use it, so it may be missing one day.
+pub fn glass(hwnd: isize, tint: (u8, u8, u8, u8)) -> bool {
+    #[repr(C)]
+    struct Policy {
+        state: u32,
+        flags: u32,
+        colour: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct Data {
+        what: u32,
+        policy: *mut Policy,
+        size: usize,
+    }
+    type Set = unsafe extern "system" fn(isize, *mut Data) -> i32;
+    const ACRYLIC: u32 = 4;
+    const ACCENT_POLICY: u32 = 19;
+    let mut policy = Policy { state: ACRYLIC, flags: 0, colour: u32::from_le_bytes([tint.0, tint.1, tint.2, tint.3]), animation: 0 };
+    let mut data = Data { what: ACCENT_POLICY, policy: &mut policy, size: size_of::<Policy>() };
+    unsafe {
+        let user = GetModuleHandleW(windows_sys::w!("user32.dll"));
+        let Some(set) = GetProcAddress(user, c"SetWindowCompositionAttribute".as_ptr().cast()) else { return false };
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, Set>(set)(hwnd, &mut data) != 0
+    }
 }
 
 /// The "Animation effects" switch in Windows' settings.
